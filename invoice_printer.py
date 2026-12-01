@@ -32,7 +32,7 @@ try:
 except Exception:  # lets the non-GUI logic be imported/tested without tkinter
     tk = None
 
-APP_VERSION = "2.2.0"                    # single source of truth - the installer reads this too
+APP_VERSION = "2.2.1"                    # single source of truth - the installer reads this too
 APP_NAME = "Invoice Printer"
 FROZEN = getattr(sys, "frozen", False)   # True when running as the packaged .exe
 
@@ -118,6 +118,10 @@ DEFAULT_CONFIG = {
     # checkbox "Print duplicate INV + PL": True = ALSO print the sheets that are normally skipped as duplicates
     # (Excel copies INV (2), PL (2) ... and INV/PL sheets with the same content).  False = skip them (default).
     "print_duplicates": False,
+    # Extra sheets that are printed with a fixed zoom + print area (regex -> percent), e.g. the courier invoice sheet
+    # "TRX_EXIMInvoiceFormRpt.Design" is printed at 70 %.  They are added to "sheet_include" automatically.
+    # Set to {} to turn the rule off.
+    "scaled_sheets": {"^TRX_EXIM": 70},
 }
 
 JOB_LOCK = threading.Lock()   # only one Excel job at a time (manual, batch or auto)
@@ -487,6 +491,43 @@ def pick_sheets(names, include, exclude):
             if not any(r.search(n) for r in exc) and any(r.search(n) for r in inc)]
 
 
+def include_patterns(cfg):
+    """sheet_include + the patterns of cfg['scaled_sheets'] (those sheets are printed too)."""
+    return list(cfg.get("sheet_include", [])) + list((cfg.get("scaled_sheets") or {}).keys())
+
+
+def sheet_zoom(name, cfg):
+    """Zoom percent for this sheet from cfg['scaled_sheets'] (first matching regex), or None."""
+    for pat, pct in (cfg.get("scaled_sheets") or {}).items():
+        try:
+            if re.search(pat, name, re.I):
+                return max(10, min(400, int(pct)))
+        except (re.error, ValueError, TypeError):
+            continue
+    return None
+
+
+def apply_scaling(wb, picked, cfg):
+    """Set zoom (and a print area = used range, when the sheet has none) on the sheets that match scaled_sheets.
+    The workbook is opened read-only and closed without saving, so the file on disk is never changed.
+    Returns a note such as 'TRX_EXIM... at 70%'."""
+    done = []
+    for n in picked:
+        pct = sheet_zoom(n, cfg)
+        if not pct:
+            continue
+        ws = wb.Worksheets(n)
+        ps = ws.PageSetup
+        try:
+            if not ps.PrintArea:
+                ps.PrintArea = ws.UsedRange.Address
+        except Exception:
+            pass
+        ps.Zoom = pct          # a number turns off "fit to pages"
+        done.append(f"{n} at {pct}%")
+    return ", ".join(done)
+
+
 # --- invoice-number variants:  C264958 -> only INV + PL      C264958-1 -> only INV-1 + PL-1
 ALL_VARIANTS = "*"
 _QUERY_RE = re.compile(r"^\s*([A-Za-z]*\d{3,})(?:\s*-\s*(\d+|\*))?\s*$")   # C264958-*  = ALL INV/PL sheets
@@ -595,7 +636,9 @@ def sheet_signature(grid):
 
 def _sheet_kind(name):
     n = name.strip().upper()
-    return "PL" if n.startswith("PL") else "INV"
+    if n.startswith("PL"):
+        return "PL"
+    return "INV" if n.startswith("INV") else "OTHER"
 
 
 def pair_warning(picked):
@@ -603,6 +646,8 @@ def pair_warning(picked):
     Groups are by variant: INV + PL, INV-1 + PL-1, ...  Returns "" when every group is a complete INV+PL pair."""
     groups = {}
     for n in picked:
+        if _sheet_kind(n) == "OTHER":
+            continue     # e.g. the courier invoice sheet: not part of an INV + PL pair
         groups.setdefault(sheet_variant(n), set()).add(_sheet_kind(n))
     bad = []
     for v, kinds in groups.items():
@@ -724,7 +769,7 @@ def plan_sheets_from_file(path, cfg, variant=None):
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
         names = list(wb.sheetnames)
-        picked = filter_by_variant(pick_sheets(names, cfg["sheet_include"], cfg["sheet_exclude"]), variant)
+        picked = filter_by_variant(pick_sheets(names, include_patterns(cfg), cfg["sheet_exclude"]), variant)
         cache = {}
 
         def get_grid(name):
@@ -944,7 +989,7 @@ def process_files(paths, cfg, mode, copies=1, printer="", pdf_path=None, source=
                     open_path = prepare_copy(path, fix_dir, i, cfg.get("font_fixes")) if mode == "pdf" else path
                     wb = excel.Workbooks.Open(str(open_path), UpdateLinks=0, ReadOnly=True)
                     names = [ws.Name for ws in wb.Worksheets if ws.Visible == -1]  # -1 = visible
-                    picked = pick_sheets(names, cfg["sheet_include"], cfg["sheet_exclude"])
+                    picked = pick_sheets(names, include_patterns(cfg), cfg["sheet_exclude"])
                     picked = filter_by_variant(picked, (variants[i - 1] if variants else None))
                     if not picked:
                         v = variants[i - 1] if variants else None
@@ -973,6 +1018,13 @@ def process_files(paths, cfg, mode, copies=1, printer="", pdf_path=None, source=
                     note = "; ".join(notes)
                     if not picked:
                         raise RuntimeError("Nothing to print - all matching sheets are empty.")
+
+                    try:
+                        scaled_note = apply_scaling(wb, picked, cfg)
+                    except Exception as exc:  # noqa: BLE001
+                        scaled_note = f"WARNING: could not set zoom ({exc})"
+                    if scaled_note:
+                        note = (note + "; " if note else "") + "Scaled: " + scaled_note
 
                     if mode == "print":
                         used_printer = ""
@@ -2453,6 +2505,8 @@ class App:
             ("Auto-print only file names matching (regex)", "watch_name_regex", self.cfg["watch_name_regex"]),
             ("Print only if it has data (regex, comma)", "conditional_sheets",
              ", ".join(self.cfg.get("conditional_sheets", []))),
+            ("Also print + zoom % (regex=percent, comma)", "scaled_sheets",
+             ", ".join(f"{k}={v}" for k, v in (self.cfg.get("scaled_sheets") or {}).items())),
         ]
         vars_ = {}
         for r, (label, key, value) in enumerate(fields):
@@ -2475,6 +2529,17 @@ class App:
             self.cfg["target_folder_name"] = vars_["target_folder_name"].get().strip()
             for key in ("sheet_include", "sheet_exclude", "conditional_sheets"):
                 self.cfg[key] = [p.strip() for p in vars_[key].get().split(",") if p.strip()]
+            scaled = {}
+            for part in vars_["scaled_sheets"].get().split(","):
+                if "=" in part:
+                    k, v = part.rsplit("=", 1)
+                    try:
+                        re.compile(k.strip())
+                        scaled[k.strip()] = int(v.strip().rstrip("%"))
+                    except (re.error, ValueError):
+                        messagebox.showerror("Settings", f"Invalid zoom rule: {part.strip()}", parent=win)
+                        return
+            self.cfg["scaled_sheets"] = scaled
             rx = vars_["watch_name_regex"].get().strip()
             try:
                 re.compile(rx)

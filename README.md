@@ -56,3 +56,8 @@ If the printer has *secure/hold print* (PIN typed at the printer), enter the PIN
   command. Put `SumatraPDF.exe` in the `tools` folder before `build_installer.bat` (see tools\README.txt).
 - Config keys: `print_pdf_files`, `pdf_extensions`, `pdf_target_folder_name`, `pdf_viewer_path`.
 - Auto-print (watch folder) still handles Excel files only.
+
+## Scaled sheets (e.g. courier invoice)
+Config key `scaled_sheets` (regex -> zoom %), default `{"^TRX_EXIM": 70}`: sheets such as `TRX_EXIMInvoiceFormRpt.Design`
+(SC…-UK-COURIER files) are found and printed together with INV / PL, at 70 % zoom with the print area set to the used range
+(an existing print area is kept). The Excel file itself is never modified. Also editable in Settings ("Also print + zoom %").
