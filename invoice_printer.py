@@ -21,6 +21,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import sys
 import threading
 from datetime import datetime
@@ -32,7 +33,7 @@ try:
 except Exception:  # lets the non-GUI logic be imported/tested without tkinter
     tk = None
 
-APP_VERSION = "2.2.1"                    # single source of truth - the installer reads this too
+APP_VERSION = "2.3.0"                    # single source of truth - the installer reads this too
 APP_NAME = "Invoice Printer"
 FROZEN = getattr(sys, "frozen", False)   # True when running as the packaged .exe
 
@@ -387,6 +388,67 @@ def find_many(root, numbers, target_folder="", extensions=(".xlsx", ".xlsm", ".x
             for n in ns:
                 result[n] = [dict(h, variant=parse_query(n)[1]) for h in again[base]]
     return result
+
+
+def find_all_files(root, numbers, cfg, cancel=None, skip_dir=""):
+    """Every Excel AND PDF file for the invoice numbers (not only the newest one, whatever mode the window is in).
+    Returns {"Excel": {number: [hits]}, "PDF": {number: [hits]}}.  Same folder rule as Search: matches inside the
+    target folder win; if there are none there, matches from all folders are used.
+    Files already inside `skip_dir` (the save folder) are ignored."""
+    skip = os.path.normcase(os.path.abspath(skip_dir)) + os.sep if skip_dir else ""
+    kinds = (
+        ("Excel", cfg.get("target_folder_name", ""), cfg.get("extensions", [".xlsx", ".xlsm", ".xls"]), True),
+        ("PDF", cfg.get("pdf_target_folder_name", ""), cfg.get("pdf_extensions", [".pdf"]), False),
+    )
+    result = {}
+    for kind, target, exts, base_fallback in kinds:
+        found = find_many(root, numbers, target, exts, cancel, base_fallback=base_fallback)
+        for n, hits in found.items():
+            if skip:
+                hits = [h for h in hits if not os.path.normcase(os.path.abspath(h["path"])).startswith(skip)]
+            found[n] = [h for h in hits if h["in_target"]] or hits
+        result[kind] = found
+    return result
+
+
+def _same_file_content(a, b):
+    try:
+        return os.path.getsize(a) == os.path.getsize(b) and _sha1(a) == _sha1(b)
+    except OSError:
+        return False
+
+
+def save_found_files(found, dest, progress=None):
+    """Copy the result of find_all_files into dest/Excel and dest/PDF.  The originals are never changed and nothing
+    is overwritten: an identical copy is skipped, a different file with the same name is saved as 'name (2).ext'."""
+    saved, skipped, failed = [], [], []
+    done = set()
+    todo = []
+    for kind, per_number in found.items():
+        for hits in per_number.values():
+            for h in hits:
+                if h["path"] not in done:           # C264958 and C264958-1 can point to the same file
+                    done.add(h["path"])
+                    todo.append((kind, h))
+    for i, (kind, h) in enumerate(todo, 1):
+        if progress:
+            progress(f"Saving {i} of {len(todo)}: {h['name']}")
+        try:
+            folder = os.path.join(dest, kind)
+            os.makedirs(folder, exist_ok=True)
+            stem, ext = os.path.splitext(h["name"])
+            out, n = os.path.join(folder, h["name"]), 1
+            while os.path.exists(out) and not _same_file_content(h["path"], out):
+                n += 1
+                out = os.path.join(folder, f"{stem} ({n}){ext}")
+            if os.path.exists(out):
+                skipped.append(out)
+                continue
+            shutil.copy2(h["path"], out)
+            saved.append(out)
+        except OSError as exc:
+            failed.append((h["name"], str(exc)))
+    return saved, skipped, failed
 
 
 def parse_numbers(text):
@@ -1597,6 +1659,8 @@ class App:
                                                                                sticky="ew", pady=(6, 0))
         ttk.Button(side, text="Clear", command=self.clear_query).grid(row=1, column=1, sticky="ew",
                                                                       padx=(8, 0), pady=(6, 0))
+        ttk.Button(side, text="Save all Excel + PDF…", command=self.save_all_found).grid(
+            row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         opts = ttk.Frame(self.root)
         opts.pack(fill="x", padx=16)
         self.all_var = tk.BooleanVar(value=bool(self.cfg.get("all_variants", False)))
@@ -1736,7 +1800,10 @@ class App:
                     self.busy = False
                     if isinstance(payload, dict):
                         self.set_status(payload.get("msg", "Done"))
-                        self.show_pdf_result(payload)
+                        if "report" in payload:
+                            self.show_save_result(payload)
+                        else:
+                            self.show_pdf_result(payload)
                     elif isinstance(payload, list):
                         self.set_status("Done: " + ", ".join(payload))
                     else:
@@ -1992,6 +2059,54 @@ class App:
             self.q.put(("results", (hits, fallback)))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def save_all_found(self):
+        """Search the numbers in the box for Excel AND PDF files and copy every match to a chosen folder."""
+        if self.busy:
+            return messagebox.showinfo("Save files", "Another job is still running.")
+        numbers = parse_numbers(self.get_query())
+        numbers = list(dict.fromkeys(n[:-2] if n.endswith("-*") else n for n in numbers))
+        root_dir = self.cfg["root_folder"]
+        if not root_dir or not os.path.isdir(root_dir):
+            return self.browse_root()
+        if not numbers:
+            return messagebox.showwarning("Save files", "Type or paste at least one invoice number first.")
+        dest = filedialog.askdirectory(title="Save the found Excel and PDF files to…",
+                                       initialdir=self.cfg.get("save_folder") or None)
+        if not dest:
+            return
+        if os.path.normcase(os.path.abspath(dest)) == os.path.normcase(os.path.abspath(root_dir)):
+            return messagebox.showwarning("Save files", "Choose a folder other than the root folder.")
+        self.cfg["save_folder"] = dest
+        save_config(self.cfg)
+        cfg = dict(self.cfg)
+
+        def work():
+            found = find_all_files(root_dir, numbers, cfg, skip_dir=dest)
+            saved, skipped, failed = save_found_files(found, dest, self.progress)
+            msg = f"Saved {len(saved)} file(s)."
+            if skipped:
+                msg += f"  {len(skipped)} already there."
+            lines = [msg]
+            for kind, per_number in found.items():
+                missing = [n for n in numbers if not per_number.get(n)]
+                if missing:
+                    lines.append(f"No {kind} file for: {', '.join(missing)}")
+            if failed:
+                lines.append("Failed:\n" + "\n".join(f"• {name}: {err}" for name, err in failed))
+            return {"msg": msg, "report": "\n\n".join(lines), "folder": dest,
+                    "any": bool(saved or skipped)}
+
+        self.run_bg(work, f"Searching Excel + PDF for {len(numbers)} number(s)…")
+
+    def show_save_result(self, info):
+        if not info["any"]:
+            return messagebox.showwarning("Save files", info["report"])
+        if messagebox.askyesno("Files saved", info["report"] + f"\n\nFolder: {info['folder']}\n\nOpen the folder?"):
+            try:
+                os.startfile(info["folder"])  # Windows only
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror("Invoice Printer", str(exc))
 
     def show_results(self, hits, fallback=False):
         self.results = hits

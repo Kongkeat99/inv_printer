@@ -57,6 +57,10 @@ If the printer has *secure/hold print* (PIN typed at the printer), enter the PIN
 - Config keys: `print_pdf_files`, `pdf_extensions`, `pdf_target_folder_name`, `pdf_viewer_path`.
 - Auto-print (watch folder) still handles Excel files only.
 
+## Save all Excel + PDF
+Type or paste invoice numbers → **Save all Excel + PDF…** → choose a folder. Every matching file (both types, in either
+mode) is copied into `Excel\` and `PDF\` sub-folders. Originals are not changed and nothing is overwritten.
+
 ## Scaled sheets (e.g. courier invoice)
 Config key `scaled_sheets` (regex -> zoom %), default `{"^TRX_EXIM": 70}`: sheets such as `TRX_EXIMInvoiceFormRpt.Design`
 (SC…-UK-COURIER files) are found and printed together with INV / PL, at 70 % zoom with the print area set to the used range
