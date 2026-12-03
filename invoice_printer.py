@@ -10,6 +10,7 @@ New in v2
   * Print log                (print_log.csv + a log viewer window)
   * Conditional print        (INV-1 / PL-1 / INV-2 / PL-2 are printed ONLY when the sheet has line data)
   * No duplicate printing    (INV + INV, INV + INV-1 ... with the same invoice no. and content -> printed once)
+  * Optional courier invoice (checkbox: TRX_EXIMInvoiceFormRpt.Design is printed only when ticked)
 
 Requirements : Windows + Microsoft Excel (desktop) installed
 Install once : pip install pywin32 openpyxl
@@ -120,9 +121,13 @@ DEFAULT_CONFIG = {
     # (Excel copies INV (2), PL (2) ... and INV/PL sheets with the same content).  False = skip them (default).
     "print_duplicates": False,
     # Extra sheets that are printed with a fixed zoom + print area (regex -> percent), e.g. the courier invoice sheet
-    # "TRX_EXIMInvoiceFormRpt.Design" is printed at 70 %.  They are added to "sheet_include" automatically.
-    # Set to {} to turn the rule off.
+    # "TRX_EXIMInvoiceFormRpt.Design" is printed at 70 %.
+    # They are added to the sheets to print ONLY when "print_scaled_sheets" below is True.
+    # Set to {} to turn the rule off completely.
     "scaled_sheets": {"^TRX_EXIM": 70},
+    # checkbox "Also print courier invoice sheet": True = the sheets in "scaled_sheets" (TRX_EXIM...) are printed too.
+    # False (default) = they are never picked, so they are not listed in "Will print" and not printed.
+    "print_scaled_sheets": False,
 }
 
 JOB_LOCK = threading.Lock()   # only one Excel job at a time (manual, batch or auto)
@@ -554,8 +559,10 @@ def pick_sheets(names, include, exclude):
 
 
 def include_patterns(cfg):
-    """sheet_include + the patterns of cfg['scaled_sheets'] (those sheets are printed too)."""
-    return list(cfg.get("sheet_include", [])) + list((cfg.get("scaled_sheets") or {}).keys())
+    """sheet_include + (ONLY when the checkbox "Also print courier invoice sheet" is on,
+    cfg['print_scaled_sheets']) the patterns of cfg['scaled_sheets']."""
+    extra = list((cfg.get("scaled_sheets") or {}).keys()) if cfg.get("print_scaled_sheets", False) else []
+    return list(cfg.get("sheet_include", [])) + extra
 
 
 def sheet_zoom(name, cfg):
@@ -1674,6 +1681,15 @@ class App:
                                                    "and same-content sheets (off = duplicates are skipped)",
                                        variable=self.dup_var, command=self.on_dup_toggle)
         self.dup_chk.pack(side="left")
+        # own row: optional courier invoice sheet (TRX_EXIMInvoiceFormRpt.Design, printed at 70 %)
+        opts3 = ttk.Frame(self.root)
+        opts3.pack(fill="x", padx=16)
+        self.scaled_var = tk.BooleanVar(value=bool(self.cfg.get("print_scaled_sheets", False)))
+        self.scaled_chk = ttk.Checkbutton(
+            opts3, text="Also print courier invoice sheet (TRX_EXIMInvoiceFormRpt.Design, 70 %) – "
+                        "off = this sheet is not printed",
+            variable=self.scaled_var, command=self.on_scaled_toggle)
+        self.scaled_chk.pack(side="left")
         self.pdf_var = tk.BooleanVar(value=bool(self.cfg.get("print_pdf_files", False)))
         ttk.Checkbutton(opts, text="Print PDF files (search .pdf) instead of Excel",
                         variable=self.pdf_var, command=self.on_pdf_toggle).pack(side="left", padx=(20, 0))
@@ -1709,6 +1725,7 @@ class App:
         if self.pdf_mode():
             self.all_chk.configure(state="disabled")
             self.dup_chk.configure(state="disabled")
+            self.scaled_chk.configure(state="disabled")
         self.btn_print.pack(side="left")
         self.btn_print_all = ttk.Button(actions, text="Print ALL found", command=self.do_print_many,
                                         state="disabled")
@@ -1945,6 +1962,7 @@ class App:
         try:
             self.all_chk.configure(state="disabled" if self.pdf_mode() else "normal")
             self.dup_chk.configure(state="disabled" if self.pdf_mode() else "normal")
+            self.scaled_chk.configure(state="disabled" if self.pdf_mode() else "normal")
         except Exception:
             pass
         self.results = []
@@ -1965,6 +1983,14 @@ class App:
     def on_dup_toggle(self):
         """Checkbox "Print duplicate INV + PL": also print INV (2) / PL (2) and same-content sheets."""
         self.cfg["print_duplicates"] = bool(self.dup_var.get())
+        save_config(self.cfg)
+        self.plan.clear()          # cached plans were built with the old rule
+        if self.get_query():
+            self.search()
+
+    def on_scaled_toggle(self):
+        """Checkbox "Also print courier invoice sheet": TRX_EXIMInvoiceFormRpt.Design is printed only when ticked."""
+        self.cfg["print_scaled_sheets"] = bool(self.scaled_var.get())
         save_config(self.cfg)
         self.plan.clear()          # cached plans were built with the old rule
         if self.get_query():
@@ -2620,7 +2646,7 @@ class App:
             ("Auto-print only file names matching (regex)", "watch_name_regex", self.cfg["watch_name_regex"]),
             ("Print only if it has data (regex, comma)", "conditional_sheets",
              ", ".join(self.cfg.get("conditional_sheets", []))),
-            ("Also print + zoom % (regex=percent, comma)", "scaled_sheets",
+            ("Optional sheets + zoom % (regex=percent, comma)", "scaled_sheets",
              ", ".join(f"{k}={v}" for k, v in (self.cfg.get("scaled_sheets") or {}).items())),
         ]
         vars_ = {}
