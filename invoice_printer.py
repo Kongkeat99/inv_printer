@@ -128,6 +128,9 @@ DEFAULT_CONFIG = {
     # checkbox "Also print courier invoice sheet": True = the sheets in "scaled_sheets" (TRX_EXIM...) are printed too.
     # False (default) = they are never picked, so they are not listed in "Will print" and not printed.
     "print_scaled_sheets": False,
+    # checkbox "Also print INV.BKK sheet": True = the Bangkok invoice sheet (INV.BKK) is printed with INV + PL.
+    # False (default) = any pattern of "sheet_exclude" that mentions BKK keeps it out.
+    "print_bkk_sheets": False,
 }
 
 JOB_LOCK = threading.Lock()   # only one Excel job at a time (manual, batch or auto)
@@ -558,6 +561,15 @@ def pick_sheets(names, include, exclude):
             if not any(r.search(n) for r in exc) and any(r.search(n) for r in inc)]
 
 
+def exclude_patterns(cfg):
+    """sheet_exclude, minus the patterns that mention BKK when the checkbox "Also print INV.BKK sheet"
+    (cfg['print_bkk_sheets']) is on.  Everything else in sheet_exclude (e.g. ^ERP) still applies."""
+    exc = list(cfg.get("sheet_exclude", []))
+    if cfg.get("print_bkk_sheets", False):
+        exc = [p for p in exc if "bkk" not in str(p).lower()]
+    return exc
+
+
 def include_patterns(cfg):
     """sheet_include + (ONLY when the checkbox "Also print courier invoice sheet" is on,
     cfg['print_scaled_sheets']) the patterns of cfg['scaled_sheets']."""
@@ -816,6 +828,66 @@ def grid_has_data(grid):
     return False
 
 
+_REF_RE = re.compile(r"^=\s*(?:'([^']+)'|([A-Za-z0-9_.]+))!\$?([A-Z]{1,3})\$?(\d+)\s*$")
+_LOCAL_REF_RE = re.compile(r"^=\s*\$?([A-Z]{1,3})\$?(\d+)\s*$")
+_TOTAL_RE = re.compile(r"^=\s*(SUM|SUBTOTAL)\s*\(", re.I)
+
+
+def _col_index(letters):
+    n = 0
+    for ch in letters.upper():
+        n = n * 26 + ord(ch) - 64
+    return n - 1
+
+
+def grid_has_data_uncached(grid, fgrid, cell_value, sheet=None):
+    """Second opinion for a sheet that grid_has_data() calls empty.
+
+    A workbook saved WITHOUT calculated values (written by a script / tool and never recalculated in
+    Excel) has quantity cells like  ='INV-1'!S26  whose stored value is None, so the fast check sees
+    'no quantity' although Excel would show one (this is how PL-1 ... PL-4 were reported as empty while
+    INV-1 ... INV-4, which hold typed numbers, printed).
+    grid   = stored values, fgrid = the same cells as formulas,
+    cell_value(sheet, col, row) -> stored number of another cell (0-based col/row; None = unknown).
+    Returns True when the sheet has a line item - or when we cannot tell (never skip by mistake).
+    Total rows (=SUM(...)) are ignored; a plain number > 0 is handled by grid_has_data()."""
+    rows, frows = _grid_rows(grid), _grid_rows(fgrid)
+    hdr = None
+    for r, row in enumerate(rows[:60]):
+        for c, v in enumerate(row):
+            if isinstance(v, str) and "QUANTITY" in v.upper():
+                hdr = (r, c)
+                break
+        if hdr:
+            break
+    if not hdr:
+        return True
+    r0, c0 = hdr
+    for ri in range(r0 + 1, len(rows)):
+        v = rows[ri][c0] if c0 < len(rows[ri]) else None
+        f = frows[ri][c0] if ri < len(frows) and c0 < len(frows[ri]) else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if v > 0:
+                return True
+            continue
+        if not (isinstance(f, str) and f.startswith("=")):
+            continue                          # plain empty / text cell
+        if _TOTAL_RE.match(f):
+            continue                          # a TOTAL row, not a line item
+        m = _REF_RE.match(f)
+        if m:
+            ref_sheet, col, row = (m.group(1) or m.group(2)), m.group(3), int(m.group(4))
+        else:
+            m = _LOCAL_REF_RE.match(f)
+            if not m:
+                return True                   # a formula we cannot follow -> do not skip the sheet
+            ref_sheet, col, row = sheet, m.group(1), int(m.group(2))
+        val = cell_value(ref_sheet, _col_index(col), row - 1)
+        if val is None or val > 0:
+            return True                       # unknown, or a real quantity
+    return False
+
+
 def split_by_condition(picked, cfg, has_data):
     """picked sheet names -> (to_print, skipped).  `has_data(name)` -> bool is only called for
     conditional sheets (INV-1 / PL-1 / INV-2 / PL-2)."""
@@ -836,21 +908,65 @@ def plan_sheets_from_file(path, cfg, variant=None):
         return None
     import openpyxl
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    wbf = None
     try:
         names = list(wb.sheetnames)
-        picked = filter_by_variant(pick_sheets(names, include_patterns(cfg), cfg["sheet_exclude"]), variant)
-        cache = {}
+        picked = filter_by_variant(pick_sheets(names, include_patterns(cfg), exclude_patterns(cfg)), variant)
+        cache, fcache = {}, {}
 
         def get_grid(name):
             if name not in cache:
-                cache[name] = [list(r) for r in wb[name].iter_rows(max_row=80, values_only=True)]
+                cache[name] = [list(r) for r in wb[name].iter_rows(
+                    min_row=1, min_col=1, max_row=80, values_only=True)]
             return cache[name]
 
+        def get_fgrid(name):                  # the same cells as formulas (opened only when needed)
+            nonlocal wbf
+            if wbf is None:
+                wbf = openpyxl.load_workbook(path, read_only=True, data_only=False)
+            if name not in fcache:
+                fcache[name] = [list(r) for r in wbf[name].iter_rows(
+                    min_row=1, min_col=1, max_row=80, values_only=True)]
+            return fcache[name]
+
+        def cell_value(sheet, col, row, depth=0):
+            """Stored number of one cell; follows a plain reference formula (max 3 levels). None = unknown."""
+            try:
+                g, fg = get_grid(sheet), get_fgrid(sheet)
+                v = g[row][col] if row < len(g) and col < len(g[row]) else None
+                f = fg[row][col] if row < len(fg) and col < len(fg[row]) else None
+            except Exception:
+                return None
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return v
+            if isinstance(f, (int, float)) and not isinstance(f, bool):
+                return f
+            if f is None and v is None:
+                return 0                      # really empty cell
+            if isinstance(f, str) and f.startswith("=") and depth < 3:
+                m = _REF_RE.match(f)
+                if m:
+                    return cell_value(m.group(1) or m.group(2), _col_index(m.group(3)), int(m.group(4)) - 1, depth + 1)
+                m = _LOCAL_REF_RE.match(f)
+                if m:
+                    return cell_value(sheet, _col_index(m.group(1)), int(m.group(2)) - 1, depth + 1)
+            return None
+
+        def has_data(n):
+            if grid_has_data(get_grid(n)):
+                return True
+            try:                              # looks empty: formulas saved without values?
+                return grid_has_data_uncached(get_grid(n), get_fgrid(n), cell_value, n)
+            except Exception:
+                return True                   # cannot check -> print rather than skip
+
         ccfg = cfg_for_variant(cfg, variant)
-        to_print, empty = split_by_condition(picked, ccfg, lambda n: grid_has_data(get_grid(n)))
+        to_print, empty = split_by_condition(picked, ccfg, has_data)
         to_print, dupes = drop_duplicates(to_print, cfg, get_grid)
     finally:
         wb.close()
+        if wbf is not None:
+            wbf.close()
     return names, to_print, empty, dupes
 
 
@@ -1058,7 +1174,7 @@ def process_files(paths, cfg, mode, copies=1, printer="", pdf_path=None, source=
                     open_path = prepare_copy(path, fix_dir, i, cfg.get("font_fixes")) if mode == "pdf" else path
                     wb = excel.Workbooks.Open(str(open_path), UpdateLinks=0, ReadOnly=True)
                     names = [ws.Name for ws in wb.Worksheets if ws.Visible == -1]  # -1 = visible
-                    picked = pick_sheets(names, include_patterns(cfg), cfg["sheet_exclude"])
+                    picked = pick_sheets(names, include_patterns(cfg), exclude_patterns(cfg))
                     picked = filter_by_variant(picked, (variants[i - 1] if variants else None))
                     if not picked:
                         v = variants[i - 1] if variants else None
@@ -1690,6 +1806,14 @@ class App:
                         "off = this sheet is not printed",
             variable=self.scaled_var, command=self.on_scaled_toggle)
         self.scaled_chk.pack(side="left")
+        # own row: optional INV.BKK sheet (Bangkok invoice) - printed together with INV + PL
+        opts4 = ttk.Frame(self.root)
+        opts4.pack(fill="x", padx=16)
+        self.bkk_var = tk.BooleanVar(value=bool(self.cfg.get("print_bkk_sheets", False)))
+        self.bkk_chk = ttk.Checkbutton(
+            opts4, text="Also print INV.BKK sheet (Bangkok invoice) – off = this sheet is not printed",
+            variable=self.bkk_var, command=self.on_bkk_toggle)
+        self.bkk_chk.pack(side="left")
         self.pdf_var = tk.BooleanVar(value=bool(self.cfg.get("print_pdf_files", False)))
         ttk.Checkbutton(opts, text="Print PDF files (search .pdf) instead of Excel",
                         variable=self.pdf_var, command=self.on_pdf_toggle).pack(side="left", padx=(20, 0))
@@ -1726,6 +1850,7 @@ class App:
             self.all_chk.configure(state="disabled")
             self.dup_chk.configure(state="disabled")
             self.scaled_chk.configure(state="disabled")
+            self.bkk_chk.configure(state="disabled")
         self.btn_print.pack(side="left")
         self.btn_print_all = ttk.Button(actions, text="Print ALL found", command=self.do_print_many,
                                         state="disabled")
@@ -1963,6 +2088,7 @@ class App:
             self.all_chk.configure(state="disabled" if self.pdf_mode() else "normal")
             self.dup_chk.configure(state="disabled" if self.pdf_mode() else "normal")
             self.scaled_chk.configure(state="disabled" if self.pdf_mode() else "normal")
+            self.bkk_chk.configure(state="disabled" if self.pdf_mode() else "normal")
         except Exception:
             pass
         self.results = []
@@ -1991,6 +2117,14 @@ class App:
     def on_scaled_toggle(self):
         """Checkbox "Also print courier invoice sheet": TRX_EXIMInvoiceFormRpt.Design is printed only when ticked."""
         self.cfg["print_scaled_sheets"] = bool(self.scaled_var.get())
+        save_config(self.cfg)
+        self.plan.clear()          # cached plans were built with the old rule
+        if self.get_query():
+            self.search()
+
+    def on_bkk_toggle(self):
+        """Checkbox "Also print INV.BKK sheet": INV.BKK is printed (with INV + PL) only when ticked."""
+        self.cfg["print_bkk_sheets"] = bool(self.bkk_var.get())
         save_config(self.cfg)
         self.plan.clear()          # cached plans were built with the old rule
         if self.get_query():
