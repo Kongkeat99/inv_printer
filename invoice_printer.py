@@ -111,6 +111,9 @@ DEFAULT_CONFIG = {
     # one blank page after it, so the next file starts on a new sheet (front side), not on the back of the last one.
     "pdf_duplex": False,
     "pdf_duplex_mode": "duplexlong",     # "duplexlong" = flip on the long edge (portrait), "duplexshort" = short edge
+    # After SumatraPDF hands a file to Windows, the app checks the queue for at most this many seconds and then sends
+    # the next file (the printer keeps printing meanwhile).  A job that got stuck is reported after the batch.
+    "pdf_spool_check_sec": 1.5,
     "pdf_sumatra_silent": False,         # True = hide SumatraPDF's own error messages (always on while pdf_quiet is True)
     "pdf_sumatra_extra": "",             # extra SumatraPDF -print-settings, e.g. "fit" or "fit,monochrome" ("" = none)
     "pdf_viewer_path": "",               # optional: full path of SumatraPDF.exe / AcroRd32.exe; "" = auto-detect
@@ -843,7 +846,13 @@ def drop_duplicates(picked, cfg, get_grid):
     if not cfg.get("skip_duplicate_sheets", True):
         return list(picked), dupes
     seen, kept = {}, []
+    per_kind = {}
     for n in picked:
+        per_kind[_sheet_kind(n)] = per_kind.get(_sheet_kind(n), 0) + 1
+    for n in picked:
+        if per_kind[_sheet_kind(n)] < 2:
+            kept.append(n)       # the only INV (or the only PL): nothing to compare with -> do not even read it
+            continue
         try:
             sig = sheet_signature(get_grid(n))
         except Exception:
@@ -856,6 +865,15 @@ def drop_duplicates(picked, cfg, get_grid):
             seen[key] = n
             kept.append(n)
     return kept, dupes
+
+
+HEAD_RANGE = "A1:BH200"          # top-left block (200 rows x 60 columns) - where the QUANTITY header and the first lines are
+
+
+def sheet_head_grid(ws):
+    """The top-left block of an Excel sheet as a 2-D tuple, in ONE small COM call.  Enough to see whether the sheet
+    has line items (grid_has_data); much faster than UsedRange.Value on a sheet with thousands of formatted cells."""
+    return ws.Range(HEAD_RANGE).Value
 
 
 def _is_conditional(name, cfg):
@@ -1247,7 +1265,7 @@ def process_files(paths, cfg, mode, copies=1, printer="", pdf_path=None, source=
 
                     def has_data(sheet_name):
                         try:
-                            return grid_has_data(wb.Worksheets(sheet_name).UsedRange.Value)
+                            return grid_has_data(sheet_head_grid(wb.Worksheets(sheet_name)))
                         except Exception:
                             return True  # cannot read -> print rather than silently drop
 
@@ -1408,7 +1426,7 @@ def save_sheets_as_excel(paths, cfg, groups, dest, progress=None):
                         try:
                             if group not in ("", "SG", "CN"):      # INV-n: leave out blank sheets
                                 sheets = [n for n in sheets
-                                          if grid_has_data(wb.Worksheets(n).UsedRange.Value)]
+                                          if grid_has_data(sheet_head_grid(wb.Worksheets(n)))]
                             if not sheets:
                                 problems.append(f"{name}: no {label} sheet with data")
                                 continue
@@ -1561,40 +1579,83 @@ def _spool_jobs(printer):
         return None
 
 
-def _spool_report(printer, path, seconds=10):
-    """After the PDF program returns, watch the Windows queue for this file's job.
-    Raises RuntimeError when the job is stuck / in error (so the log no longer says OK), else returns a note."""
-    import time
+_BAD_JOB_STATES = [("JOB_STATUS_ERROR", "error"), ("JOB_STATUS_OFFLINE", "printer offline"),
+                   ("JOB_STATUS_PAPEROUT", "paper out"), ("JOB_STATUS_USER_INTERVENTION", "printer needs attention"),
+                   ("JOB_STATUS_BLOCKED_DEVQ", "blocked (printer/driver problem)"),
+                   ("JOB_STATUS_PAUSED", "queue paused")]
+
+
+def _job_ids(printer):
+    """JobIds now in the Windows queue of this printer (None if the queue cannot be read)."""
+    jobs = _spool_jobs(printer)
+    return None if jobs is None else {j.get("JobId") for j in jobs}
+
+
+def _job_problem(job):
+    """Why a Windows print job is stuck ('' = it looks healthy)."""
     try:
         import win32print as wp
     except Exception:
         return ""
-    stem = Path(path).stem.lower()
-    bad = [("JOB_STATUS_ERROR", "error"), ("JOB_STATUS_OFFLINE", "printer offline"),
-           ("JOB_STATUS_PAPEROUT", "paper out"), ("JOB_STATUS_USER_INTERVENTION", "printer needs attention"),
-           ("JOB_STATUS_BLOCKED_DEVQ", "blocked (printer/driver problem)"), ("JOB_STATUS_PAUSED", "queue paused")]
-    seen = False
+    for const, text in _BAD_JOB_STATES:
+        if job.get("Status", 0) & getattr(wp, const, 0):
+            return text
+    return ""
+
+
+def _stuck_message(why):
+    return (f"Job reached the Windows print queue but is stuck: {why}. "
+            f"Open Settings > Printers > this printer > Open queue and check it.")
+
+
+def _spool_report(printer, before, seconds=1.5):
+    """A BRIEF check after the PDF program returned - it does not wait for the printer to finish the job, so the
+    next file can be sent while this one is still printing.  `before` = _job_ids(printer) taken before sending.
+    The job is the one whose JobId is new.  Returns (note, job_id or None); raises RuntimeError when the new job
+    is already stuck (error / offline / paper out ...).  A job still queued is checked once more after the batch
+    (see _late_spool_check)."""
+    import time
+    if before is None:
+        return " | queue not readable", None
     end = time.time() + seconds
-    while time.time() < end:
+    seen_id, healthy = None, 0
+    while True:
         jobs = _spool_jobs(printer)
         if jobs is None:
-            return " | queue not readable"
-        mine = [j for j in jobs if stem in str(j.get("pDocument", "")).lower()]
+            return " | queue not readable", None
+        mine = [j for j in jobs if j.get("JobId") not in before]
         for j in mine:
-            seen = True
-            for const, text in bad:
-                if j.get("Status", 0) & getattr(wp, const, 0):
-                    raise RuntimeError(f"Job reached the Windows print queue but is stuck: {text}. "
-                                       f"Open Settings > Printers > this printer > Open queue and check it.")
-        if seen and not mine:
-            return " | job left the queue (sent to printer)"
-        if seen:
-            time.sleep(0.5)
-            continue
-        time.sleep(0.5)
-    if seen:
-        return " | job still in queue after %ds (printer busy / waiting)" % seconds
-    return " | no job seen in Windows queue (printed instantly, or it never reached the spooler)"
+            seen_id = j.get("JobId")
+            why = _job_problem(j)
+            if why:
+                raise RuntimeError(_stuck_message(why))
+        if seen_id is not None and not mine:
+            return " | job left the queue (sent to printer)", None
+        healthy = healthy + 1 if mine else 0
+        if healthy >= 2 or time.time() >= end:        # job is in the queue and looks fine -> move on
+            break
+        time.sleep(0.25)
+    if seen_id is not None:
+        return " | job queued - printing continues in the background", seen_id
+    return " | no new job seen in the Windows queue (printed instantly, or it never reached the spooler)", None
+
+
+def _late_spool_check(jobs, results, tag, copies=""):
+    """After a whole batch: jobs that were still queued when their file was sent - did any get stuck meanwhile?
+    jobs = [(printer, job_id, [source file paths])].  A stuck job turns its files into FAILED (list + print log)."""
+    for printer, job_id, paths in jobs:
+        queue = _spool_jobs(printer)
+        for j in queue or []:
+            if j.get("JobId") != job_id:
+                continue
+            why = _job_problem(j)
+            if not why:
+                continue
+            msg = _stuck_message(why)
+            for r in results:
+                if r["path"] in paths and r["ok"]:
+                    r["ok"], r["error"] = False, msg
+                    write_log(tag, r["name"], r["sheets"], copies, printer, "FAILED", msg)
 
 
 def _hidden_startupinfo():
@@ -1610,7 +1671,8 @@ def _hidden_startupinfo():
 
 
 def _print_one_pdf(kind, exe, path, printer, copies, cfg=None):
-    """Send ONE pdf to the printer. Returns a short text for the log, raises RuntimeError on failure."""
+    """Send ONE pdf to the printer. Returns (short text for the log, job) - job = (printer, JobId) of a job that is
+    still queued (checked again after the batch) or None.  Raises RuntimeError on failure."""
     import subprocess
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     si = _hidden_startupinfo() if (cfg or {}).get("pdf_quiet", True) else None   # quiet: no viewer window flashes up
@@ -1618,6 +1680,7 @@ def _print_one_pdf(kind, exe, path, printer, copies, cfg=None):
         raise RuntimeError(f"Printer not found on this PC: '{printer}'. Pick another printer in the drop-down.")
     cmd = build_pdf_print_command(kind, exe, path, printer, copies, cfg)
     if kind == "sumatra":
+        before = _job_ids(printer)                  # queue before sending: the new JobId is this file's job
         try:
             r = subprocess.run(cmd, creationflags=flags, startupinfo=si, timeout=60, capture_output=True, text=True)
         except subprocess.TimeoutExpired:
@@ -1629,8 +1692,9 @@ def _print_one_pdf(kind, exe, path, printer, copies, cfg=None):
                 f"(or set \"pdf_viewer_path\" to %LOCALAPPDATA%\\SumatraPDF\\SumatraPDF.exe).")
         if r.returncode != 0:
             raise RuntimeError(f"SumatraPDF could not print (code {r.returncode}) {r.stderr.strip()[:200]}")
-        note = _spool_report(printer, path)
-        return f"SumatraPDF ({os.path.basename(exe)}) -> {printer or '(default)'}{note}"
+        note, job = _spool_report(printer, before, float((cfg or {}).get("pdf_spool_check_sec", 1.5)))
+        return (f"SumatraPDF ({os.path.basename(exe)}) -> {printer or '(default)'}{note}",
+                (printer, job) if job is not None else None)
     if kind == "adobe":
         for _ in range(max(1, int(copies))):   # Adobe has no copies switch
             proc = subprocess.Popen(cmd, creationflags=flags, startupinfo=si)
@@ -1638,7 +1702,7 @@ def _print_one_pdf(kind, exe, path, printer, copies, cfg=None):
                 proc.wait(timeout=25)
             except subprocess.TimeoutExpired:
                 pass                           # Reader stays open after printing - the job is already sent
-        return f"Adobe ({os.path.basename(exe)}) -> {printer or '(default)'}"
+        return f"Adobe ({os.path.basename(exe)}) -> {printer or '(default)'}", None
     if not _pdf_has_printto_verb():
         raise RuntimeError(
             "Nothing was sent to the printer: no PDF printing program was found (SumatraPDF / Adobe Reader), and the "
@@ -1648,7 +1712,7 @@ def _print_one_pdf(kind, exe, path, printer, copies, cfg=None):
         import win32api
         for _ in range(max(1, int(copies))):
             win32api.ShellExecute(0, "printto", os.path.normpath(path), f'"{printer}"' if printer else None, ".", 0)
-        return f"Windows printto -> {printer or '(default)'}"
+        return f"Windows printto -> {printer or '(default)'}", None
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(
             "No program found that can print PDFs silently (" + str(exc) + "). Fix: put SumatraPDF.exe "
@@ -1668,15 +1732,20 @@ def print_pdf_files(paths, cfg, copies=1, printer="", source="manual", progress=
     with JOB_LOCK:
         kind, exe = find_pdf_viewer(cfg)
         total = len(paths)
+        queued = []                      # jobs still in the Windows queue: checked once more after the batch
         for i, path in enumerate(paths, 1):
             try:
                 if progress:
                     progress(f"Printing {os.path.basename(path)}  ({i}/{total})…")
                 if not os.path.isfile(path):
                     raise RuntimeError("File not found: " + path)
-                log(path, True, _print_one_pdf(kind, exe, path, printer, copies, cfg))
+                text, job = _print_one_pdf(kind, exe, path, printer, copies, cfg)
+                if job:
+                    queued.append((job[0], job[1], [path]))
+                log(path, True, text)
             except Exception as exc:  # noqa: BLE001
                 log(path, False, str(exc))
+        _late_spool_check(queued, results, tag, copies)
     return results
 
 
@@ -1754,12 +1823,15 @@ def print_combined_file(info, cfg, copies=1, printer="", source="combined", prog
             if progress:
                 progress(f"Printing {os.path.basename(info['path'])}  ({job})…")
             # print with the same double-sided choice the file was built with (blank pages were added for it)
-            sent = _print_one_pdf(kind, exe, info["path"], printer, copies, dict(cfg, pdf_duplex=info["duplex"]))
+            sent, queued = _print_one_pdf(kind, exe, info["path"], printer, copies,
+                                          dict(cfg, pdf_duplex=info["duplex"]))
             note = f"{job}: {os.path.basename(info['path'])} | {sent}"
             if info["duplex"] and kind != "sumatra":
                 note += " | double-sided needs SumatraPDF - the printer's own default is used"
             for f in info["files"]:
                 log(f["path"], True, note)
+            if queued:
+                _late_spool_check([(queued[0], queued[1], [f["path"] for f in info["files"]])], results, tag, copies)
         except Exception as exc:  # noqa: BLE001
             for f in info["files"]:
                 log(f["path"], False, str(exc))
