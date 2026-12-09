@@ -100,7 +100,11 @@ DEFAULT_CONFIG = {
     "print_pdf_files": False,
     "pdf_extensions": [".pdf"],
     "pdf_target_folder_name": "",        # "" = search every sub-folder (the inv&pl folder rule is for Excel files)
-    "pdf_sumatra_silent": False,         # True = hide SumatraPDF's own error messages (False = show them, easier to diagnose)
+    # QUIET PDF printing (default ON): no "Print?" question, no "done / failed" pop-up, SumatraPDF runs hidden and
+    # without its own error windows.  Result = status bar + green / red rows in the list + the print log.
+    # False = the old behaviour (confirmation and result dialogs).
+    "pdf_quiet": True,
+    "pdf_sumatra_silent": False,         # True = hide SumatraPDF's own error messages (always on while pdf_quiet is True)
     "pdf_sumatra_extra": "",             # extra SumatraPDF -print-settings, e.g. "fit" or "fit,monochrome" ("" = none)
     "pdf_viewer_path": "",               # optional: full path of SumatraPDF.exe / AcroRd32.exe; "" = auto-detect
     # True = all chosen sheets of one workbook (INV + PL ...) go to the printer as ONE print job, so a printer that
@@ -466,6 +470,37 @@ def save_found_files(found, dest, progress=None):
         except OSError as exc:
             failed.append((h["name"], str(exc)))
     return saved, skipped, failed
+
+
+def order_rows(rows, numbers=None):
+    """Rows to print, in SEARCH ORDER: the order the invoice numbers were typed / pasted / imported.
+    Rows of the same number keep the order shown in the list.  A file that matches two numbers is printed ONCE,
+    at its first position (same file + same sheet variant = same row).  Rows without a file are kept."""
+    rank = {str(n).lower(): i for i, n in enumerate(numbers or [])}
+    keyed = [(rank.get(str(r.get("number", "")).lower(), len(rank)), pos, r) for pos, r in enumerate(rows)]
+    out, seen = [], set()
+    for _rank, _pos, r in sorted(keyed, key=lambda t: (t[0], t[1])):
+        p = r.get("path")
+        if p:
+            key = (os.path.normcase(os.path.abspath(p)), r.get("variant"))
+            if key in seen:
+                continue
+            seen.add(key)
+        out.append(r)
+    return out
+
+
+def pdf_summary(res, missing=()):
+    """One status-bar line for a finished PDF print run (used instead of pop-up windows)."""
+    ok = [r for r in res if r["ok"]]
+    bad = [r for r in res if not r["ok"]]
+    text = f"Printed {len(ok)} PDF file(s)"
+    if bad:
+        why = "; ".join(f"{r['name']}: {r['error']}" for r in bad[:3])
+        text += f" – {len(bad)} FAILED: {why[:300]}  (details: Print log)"
+    if missing:
+        text += f"  |  not found: {', '.join(missing)}"
+    return text
 
 
 def parse_numbers(text):
@@ -1470,7 +1505,7 @@ def build_pdf_print_command(kind, exe, path, printer, copies, cfg=None):
         cfg = cfg or {}
         settings = ",".join(x for x in ((cfg.get("pdf_sumatra_extra") or "").strip(), f"{max(1, int(copies))}x") if x)
         cmd += ["-print-settings", settings]
-        if cfg.get("pdf_sumatra_silent", False):
+        if cfg.get("pdf_sumatra_silent", False) or cfg.get("pdf_quiet", True):
             cmd.append("-silent")
         return cmd + ["-exit-when-done", path]
     if kind == "adobe":
@@ -1550,22 +1585,32 @@ def _spool_report(printer, path, seconds=10):
     return " | no job seen in Windows queue (printed instantly, or it never reached the spooler)"
 
 
+def _hidden_startupinfo():
+    """STARTUPINFO that starts a program with its window hidden (None when that is not possible, e.g. not Windows)."""
+    try:
+        import subprocess
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0          # SW_HIDE
+        return si
+    except Exception:
+        return None
+
+
 def _print_one_pdf(kind, exe, path, printer, copies, cfg=None):
     """Send ONE pdf to the printer. Returns a short text for the log, raises RuntimeError on failure."""
     import subprocess
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    si = _hidden_startupinfo() if (cfg or {}).get("pdf_quiet", True) else None   # quiet: no viewer window flashes up
     if not _printer_exists(printer):
         raise RuntimeError(f"Printer not found on this PC: '{printer}'. Pick another printer in the drop-down.")
     cmd = build_pdf_print_command(kind, exe, path, printer, copies, cfg)
     if kind == "sumatra":
         try:
-            r = subprocess.run(cmd, creationflags=flags, timeout=60, capture_output=True, text=True)
+            r = subprocess.run(cmd, creationflags=flags, startupinfo=si, timeout=60, capture_output=True, text=True)
         except subprocess.TimeoutExpired:
-            try:
-                subprocess.run(["taskkill", "/F", "/T", "/IM", os.path.basename(exe)], creationflags=flags,
-                               capture_output=True)
-            except Exception:
-                pass
+            # subprocess.run has already stopped the process it started.  (No 'taskkill /IM SumatraPDF.exe' any
+            # more: that also closed any SumatraPDF window the user had open.)
             raise RuntimeError(
                 f"SumatraPDF did not finish within 60 s, so nothing was printed. If an 'Installer' window opened, "
                 f"'{exe}' is the SumatraPDF INSTALLER, not the program: click Install once, then restart this app "
@@ -1576,7 +1621,7 @@ def _print_one_pdf(kind, exe, path, printer, copies, cfg=None):
         return f"SumatraPDF ({os.path.basename(exe)}) -> {printer or '(default)'}{note}"
     if kind == "adobe":
         for _ in range(max(1, int(copies))):   # Adobe has no copies switch
-            proc = subprocess.Popen(cmd, creationflags=flags)
+            proc = subprocess.Popen(cmd, creationflags=flags, startupinfo=si)
             try:
                 proc.wait(timeout=25)
             except subprocess.TimeoutExpired:
@@ -2027,6 +2072,8 @@ class App:
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="left", fill="y")
+        self.tree.tag_configure("printed", foreground="#0b6b2e")    # PDF printed OK
+        self.tree.tag_configure("fail", foreground="#b00020")       # PDF failed - reason in the status bar / log
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self.on_select())
         self.tree.bind("<Control-a>", lambda _e: (self.select_all(), "break")[1])
         self.tree.bind("<Control-A>", lambda _e: (self.select_all(), "break")[1])
@@ -2045,6 +2092,15 @@ class App:
     def selected_items(self):
         """All selected rows, in list order."""
         return [self.results[int(i)] for i in sorted(self.tree.selection(), key=int)]
+
+    def mark_print_results(self, res):
+        """Green = printed, red = failed, on the rows of the result list (rows not shown here are ignored)."""
+        done = {os.path.normcase(os.path.abspath(r["path"])): r["ok"] for r in res}
+        for iid in self.tree.get_children():
+            p = self.results[int(iid)].get("path")
+            key = os.path.normcase(os.path.abspath(p)) if p else None
+            if key in done:
+                self.tree.item(iid, tags=("printed",) if done[key] else ("fail",))
 
     def select_all(self):
         self.tree.focus_set()
@@ -2089,7 +2145,9 @@ class App:
                     self.busy = False
                     if isinstance(payload, dict):
                         self.set_status(payload.get("msg", "Done"))
-                        if "report" in payload:
+                        if "print_results" in payload:          # quiet PDF printing: colour the rows, no pop-up
+                            self.mark_print_results(payload["print_results"])
+                        elif "report" in payload:
                             self.show_save_result(payload)
                         else:
                             self.show_pdf_result(payload)
@@ -2610,10 +2668,16 @@ class App:
         """Print INV + PL of every found row - all rows, or only `only` (the selected rows)."""
         if self.busy:
             return
+        pdf = self.pdf_mode()            # read the checkbox here (GUI thread), not inside the worker thread
+        quiet = pdf and bool(self.cfg.get("pdf_quiet", True))
         source = only if only is not None else self.results
+        if pdf:                          # PDF files come out in SEARCH ORDER = the order the numbers were typed
+            source = order_rows(source, parse_numbers(self.get_query()))
         rows = [h for h in source if h.get("path")]
         missing = [h.get("number", h["name"]) for h in source if not h.get("path")]
         if not rows:
+            if quiet:
+                return self.set_status("Nothing to print – no PDF file was found.")
             return messagebox.showwarning("Nothing to print", "No invoice file was found.")
         copies = max(1, int(self.copies_var.get()))
         self.cfg["copies"] = copies
@@ -2634,17 +2698,17 @@ class App:
                f"\nCopies each: {copies}\n\n" + "\n".join(line(h) for h in rows))
         if missing:
             msg += "\n\nNot found, skipped: " + ", ".join(missing)
-        if not messagebox.askyesno("Print selected?" if only is not None else "Print all?", msg):
+        if not quiet and not messagebox.askyesno("Print selected?" if only is not None else "Print all?", msg):
             return
         printer = self.current_printer()
         paths = [h["path"] for h in rows]
         variants = [h.get("variant") for h in rows]
 
-        pdf = self.pdf_mode()            # read the checkbox here (GUI thread), not inside the worker thread
-
         def work():
             if pdf:
                 res = print_pdf_files(paths, self.cfg, copies, printer, "print-all", self.progress)
+                if quiet:                # no pop-up: status bar + coloured rows + print log
+                    return {"msg": pdf_summary(res, missing), "print_results": res}
             else:
                 res = process_files(paths, self.cfg, "print", copies=copies, printer=printer,
                                     source="print-all", progress=self.progress, variants=variants)
@@ -2667,6 +2731,8 @@ class App:
         if not item:
             return
         if not item.get("path"):
+            if self.pdf_mode() and self.cfg.get("pdf_quiet", True):
+                return self.set_status("No PDF file was found for this row – select a row that has a file.")
             return messagebox.showwarning("Not found", "Select a row whose file was found "
                                                        "(or use “Print ALL found”).")
         if self.pdf_mode():
@@ -2700,7 +2766,8 @@ class App:
         copies = max(1, int(self.copies_var.get()))
         self.cfg["copies"] = copies
         save_config(self.cfg)
-        if self.cfg.get("confirm_before_print", True):
+        quiet = bool(self.cfg.get("pdf_quiet", True))
+        if self.cfg.get("confirm_before_print", True) and not quiet:
             if not messagebox.askyesno("Print PDF?", f"{item['name']}\n\nThe whole PDF file will be printed.\n\n"
                                                       f"Printer: {self.printer_label()}\nCopies: {copies}"):
                 return
@@ -2708,6 +2775,8 @@ class App:
 
         def work():
             res = print_pdf_files([item["path"]], self.cfg, copies, printer, "manual", self.progress)[0]
+            if quiet:                    # no pop-up: status bar + coloured row + print log
+                return {"msg": pdf_summary([res]), "print_results": [res]}
             if not res["ok"]:
                 raise RuntimeError(res["error"])
             return res["sheets"]
@@ -2897,19 +2966,25 @@ class App:
         msg = f"Print {len(rows)} invoice(s) on {self.printer_label()}?\nCopies each: {copies}"
         if missing:
             msg += f"\n\n{missing} number(s) were not found and will be skipped."
-        if not messagebox.askyesno("Batch print", msg, parent=self.batch_win):
+        pdf = self.pdf_mode()            # GUI thread
+        quiet = pdf and bool(self.cfg.get("pdf_quiet", True))
+        if not quiet and not messagebox.askyesno("Batch print", msg, parent=self.batch_win):
             return
         self.cfg["copies"] = copies
         save_config(self.cfg)
-        paths = [r["hit"]["path"] for r in rows]
-        variants = [None if self.pdf_mode() else r["hit"].get("variant") for r in rows]  # GUI thread
+        hits = [r["hit"] for r in rows]                 # rows are already in the order the numbers were pasted
+        if pdf:
+            hits = order_rows(hits)                     # keeps that order, prints a file that matches twice once
+        paths = [h["path"] for h in hits]
+        variants = [None if pdf else h.get("variant") for h in hits]
+        not_found = [r["number"] for r in self.batch_rows if not r["hit"]]
         printer = self.current_printer()
-
-        pdf = self.pdf_mode()            # GUI thread
 
         def work():
             if pdf:
                 res = print_pdf_files(paths, self.cfg, copies, printer, "batch", self.progress)
+                if quiet:                # no pop-up: status bar + coloured rows + print log
+                    return {"msg": pdf_summary(res, not_found), "print_results": res}
             else:
                 res = process_files(paths, self.cfg, "print", copies=copies, printer=printer,
                                     source="batch", progress=self.progress, variants=variants)
