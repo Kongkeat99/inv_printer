@@ -1680,68 +1680,100 @@ def print_pdf_files(paths, cfg, copies=1, printer="", source="manual", progress=
     return results
 
 
-def print_pdf_combined(paths, cfg, copies=1, printer="", source="manual", progress=None):
-    """Print several PDF files as ONE print job (one spool job, one printer PIN / code prompt).
-    The files are merged in the given order (= search order) into one PDF in <app folder>/combined_print/.
+def build_combined_pdf(paths, cfg, progress=None):
+    """Merge PDF files (in the given order = search order) into ONE PDF in <app folder>/combined_print/.
+    Nothing is printed here - the window shows the result first, then "Print combined PDF" prints it.
     With cfg["pdf_duplex"] a file with an odd number of pages gets a blank page after it, so each file starts on a
-    new sheet when the job is printed double-sided.  A file that cannot be read is skipped and reported.
-    Same result shape as print_pdf_files: one dict per source file (every file is written to the print log)."""
+    new sheet when the job is printed double-sided.
+    Returns {"path", "files": [{"path", "name", "pages", "blank"}], "pages", "blank", "duplex", "failed": [(path, why)]}.
+    A file that is missing or cannot be read is skipped, listed in "failed" and written to the print log."""
     import time
+    todo, failed = [], []
+    for p in paths:
+        if os.path.isfile(p):
+            todo.append(p)
+        else:
+            failed.append((p, "File not found: " + p))
+    info = {"path": "", "files": [], "pages": 0, "blank": 0, "duplex": bool(cfg.get("pdf_duplex", False)),
+            "failed": failed}
+    if todo:
+        folder = APP_DIR / "combined_print"
+        folder.mkdir(parents=True, exist_ok=True)
+        for old in folder.glob("Combined_*.pdf"):              # keep only the last two days
+            try:
+                if old.stat().st_mtime < time.time() - 2 * 86400:
+                    old.unlink()
+            except OSError:
+                pass
+        out = str(folder / f"Combined_{datetime.now():%Y%m%d_%H%M%S}.pdf")
+        if progress:
+            progress(f"Combining {len(todo)} PDF file(s)…")
+        stats = {}
+        merge_pdfs(todo, out, pad_odd=info["duplex"], stats=stats)
+        failed += [(p, "The PDF could not be read: " + why) for p, why in stats["failed"]]
+        info["files"] = [{"path": p, "name": os.path.basename(p), "pages": n, "blank": b}
+                         for p, n, b in stats["files"]]
+        info["pages"], info["blank"] = stats["pages"], stats["blank"]
+        if info["files"]:
+            info["path"] = out
+        else:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+    for p, why in failed:
+        write_log("combine/pdf", os.path.basename(p), ["PDF file (combined)"], "", "-", "FAILED", why)
+    return info
+
+
+def combined_job_text(info):
+    """'3 file(s), 8 page(s) incl. 2 blank, double-sided'"""
+    return (f"{len(info['files'])} file(s), {info['pages']} page(s)"
+            + (f" incl. {info['blank']} blank" if info["blank"] else "")
+            + (", double-sided" if info.get("duplex") else ""))
+
+
+def print_combined_file(info, cfg, copies=1, printer="", source="combined", progress=None):
+    """Print the file made by build_combined_pdf as ONE print job (one spool job, one printer PIN / code prompt).
+    Same result shape as print_pdf_files: one dict per source file (every file is written to the print log)."""
     tag = f"{source}/print-pdf-combined"
     results = []
+    job = "1 print job, " + combined_job_text(info)
 
-    def log(path, ok, msg="", job=""):
+    def log(path, ok, msg=""):
         name = os.path.basename(path)
         write_log(tag, name, ["PDF file (combined)"], copies, printer, "OK" if ok else "FAILED", msg)
         results.append({"path": path, "name": name, "ok": ok, "sheets": ["PDF file (combined)"], "error": msg,
                         "combined": job})
 
     with JOB_LOCK:
-        todo = []
-        for p in paths:
-            if os.path.isfile(p):
-                todo.append(p)
-            else:
-                log(p, False, "File not found: " + p)
-        if not todo:
-            return results
-        folder = APP_DIR / "combined_print"
-        out = str(folder / f"Combined_{datetime.now():%Y%m%d_%H%M%S}.pdf")
-        stats = {}
         try:
-            folder.mkdir(parents=True, exist_ok=True)
-            for old in folder.glob("Combined_*.pdf"):          # keep only the last two days
-                try:
-                    if old.stat().st_mtime < time.time() - 2 * 86400:
-                        old.unlink()
-                except OSError:
-                    pass
-            if progress:
-                progress(f"Combining {len(todo)} PDF file(s) into one print job…")
-            duplex = bool(cfg.get("pdf_duplex", False))
-            merge_pdfs(todo, out, pad_odd=duplex, stats=stats)
-            bad = dict(stats.get("failed", []))
-            good = [p for p in todo if p not in bad]
-            for p, why in bad.items():
-                log(p, False, "Not printed - the PDF could not be read: " + why)
-            if not good:
-                return results
+            if not os.path.isfile(info["path"]):
+                raise RuntimeError("The combined PDF no longer exists - combine the files again.")
             kind, exe = find_pdf_viewer(cfg)
-            job = (f"1 print job, {len(good)} file(s), {stats['pages']} page(s)"
-                   + (f" incl. {stats['blank']} blank" if stats["blank"] else ""))
             if progress:
-                progress(f"Printing {job}…")
-            sent = _print_one_pdf(kind, exe, out, printer, copies, cfg)
-            note = f"{job}: {os.path.basename(out)} | {sent}"
-            if duplex and kind != "sumatra":
+                progress(f"Printing {os.path.basename(info['path'])}  ({job})…")
+            # print with the same double-sided choice the file was built with (blank pages were added for it)
+            sent = _print_one_pdf(kind, exe, info["path"], printer, copies, dict(cfg, pdf_duplex=info["duplex"]))
+            note = f"{job}: {os.path.basename(info['path'])} | {sent}"
+            if info["duplex"] and kind != "sumatra":
                 note += " | double-sided needs SumatraPDF - the printer's own default is used"
-            for p in good:
-                log(p, True, note, job)
+            for f in info["files"]:
+                log(f["path"], True, note)
         except Exception as exc:  # noqa: BLE001
-            done = {r["path"] for r in results}
-            for p in todo:
-                if p not in done:
-                    log(p, False, str(exc))
+            for f in info["files"]:
+                log(f["path"], False, str(exc))
+    return results
+
+
+def print_pdf_combined(paths, cfg, copies=1, printer="", source="manual", progress=None):
+    """Combine AND print in one go (no preview step).  The window itself uses build_combined_pdf first, shows the
+    result, and prints on the button.  Same result shape as print_pdf_files: one dict per source file."""
+    info = build_combined_pdf(paths, cfg, progress)
+    results = [{"path": p, "name": os.path.basename(p), "ok": False, "sheets": ["PDF file (combined)"],
+                "error": why, "combined": ""} for p, why in info["failed"]]
+    if info["files"]:
+        results += print_combined_file(info, cfg, copies, printer, source, progress)
     return results
 
 
@@ -1771,7 +1803,7 @@ def merge_pdfs(pdf_files, out_path, titles=None, pad_odd=False, stats=None):
             raise RuntimeError("Combining PDFs needs the 'pypdf' package, which is missing from this build.\n"
                                "Developers: run   pip install pypdf   and rebuild.")
     writer = PdfWriter()
-    blanks, failed = 0, []
+    blanks, failed, per_file = 0, [], []
     for n, f in enumerate(pdf_files):
         try:
             reader = PdfReader(str(f))
@@ -1791,7 +1823,9 @@ def merge_pdfs(pdf_files, out_path, titles=None, pad_odd=False, stats=None):
                 writer.add_outline_item((titles[n] if titles else Path(f).stem), first)
             except Exception:
                 pass
-            if pad_odd and len(pages) % 2 == 1:
+            padded = bool(pad_odd and len(pages) % 2 == 1)
+            per_file.append((f, len(pages), 1 if padded else 0))
+            if padded:
                 last = pages[-1]
                 width, height = float(last.mediabox.width), float(last.mediabox.height)
                 try:
@@ -1804,7 +1838,7 @@ def merge_pdfs(pdf_files, out_path, titles=None, pad_odd=False, stats=None):
     with open(out_path, "wb") as fh:
         writer.write(fh)
     if stats is not None:
-        stats.update(pages=len(writer.pages), blank=blanks, failed=failed)
+        stats.update(pages=len(writer.pages), blank=blanks, failed=failed, files=per_file)
     return len(writer.pages)
 
 
@@ -1950,9 +1984,10 @@ class App:
         self.watch_stop = None
         self.batch_win = None
         self.batch_rows = []
+        self.combined = None        # result of the last "combine" (see build_combined_pdf), shown in the panel
 
         root.title(f"{APP_NAME}  v{APP_VERSION}")
-        root.geometry("1000x820")
+        root.geometry("1000x880")
         root.minsize(860, 600)
         self._style()
         self._build()
@@ -2152,6 +2187,7 @@ class App:
 
         actions = ttk.Frame(self.root)
         actions.pack(fill="x", side="bottom", pady=(8, 8), **pad)
+        self._build_combined_panel(actions)
         ttk.Label(actions, text="Copies").pack(side="left")
         self.copies_var = tk.IntVar(value=int(self.cfg["copies"]))
         ttk.Spinbox(actions, from_=1, to=20, width=4, textvariable=self.copies_var).pack(side="left", padx=(6, 16))
@@ -2269,6 +2305,8 @@ class App:
                         self.set_status(payload.get("msg", "Done"))
                         if "print_results" in payload:          # quiet PDF printing: colour the rows, no pop-up
                             self.mark_print_results(payload["print_results"])
+                        elif "combined" in payload:             # combine finished: show it, print on the button
+                            self.show_combined(payload["combined"], payload.get("not_found", ()))
                         elif "report" in payload:
                             self.show_save_result(payload)
                         else:
@@ -2435,15 +2473,142 @@ class App:
         state = "normal" if self.pdf_mode() else "disabled"
         for chk in (self.combine_chk, self.duplex_chk):
             chk.configure(state=state)
+        self._sync_combine_panel()
+
+    # ---- combined PDF: build first, show it, then print on the button
+    def _build_combined_panel(self, actions):
+        self.actions_frame = actions
+        self.comb_panel = ttk.LabelFrame(self.root, text=" Combined PDF – check it, then print ", padding=(10, 6))
+        self.comb_title = tk.StringVar(value="")
+        self.comb_detail = tk.StringVar(value="")
+        ttk.Label(self.comb_panel, textvariable=self.comb_title, style="Plan.TLabel", wraplength=700).grid(
+            row=0, column=0, sticky="w")
+        ttk.Label(self.comb_panel, textvariable=self.comb_detail, style="Hint.TLabel", wraplength=700).grid(
+            row=1, column=0, sticky="w", pady=(2, 0))
+        self.btn_comb_open = ttk.Button(self.comb_panel, text="Open", command=self.open_combined)
+        self.btn_comb_print = ttk.Button(self.comb_panel, text="Print combined PDF", style="Primary.TButton",
+                                         command=self.print_combined)
+        self.btn_comb_save = ttk.Button(self.comb_panel, text="Save as…", command=self.save_combined)
+        self.btn_comb_print.grid(row=0, column=1, rowspan=2, padx=(10, 0))
+        self.btn_comb_open.grid(row=0, column=2, rowspan=2, padx=(6, 0))
+        self.btn_comb_save.grid(row=0, column=3, rowspan=2, padx=(6, 0))
+        self.comb_panel.columnconfigure(0, weight=1)
+        self._fill_combined_panel()
+
+    def _sync_combine_panel(self):
+        """Visible in PDF mode while 'Combine' is ticked (or a combined file is waiting to be printed)."""
+        show = self.pdf_mode() and (bool(self.combine_var.get()) or self.combined is not None)
+        if show:
+            self.comb_panel.pack(fill="x", side="bottom", padx=16, pady=(0, 6), after=self.actions_frame)
+        else:
+            self.comb_panel.pack_forget()
+
+    def _fill_combined_panel(self):
+        info = self.combined
+        if not info or not info.get("files"):
+            self.comb_title.set("Nothing combined yet – press “Print ALL found” / “Print selected”: the PDFs are "
+                                "combined first and shown here.")
+            self.comb_detail.set("")
+            state = "disabled"
+        else:
+            self.comb_title.set(f"{os.path.basename(info['path'])}  –  {combined_job_text(info)}")
+            parts = [f"{f['name']} ({f['pages']}" + (" + blank" if f["blank"] else "") + ")" for f in info["files"]]
+            if len(parts) > 12:
+                parts = parts[:12] + [f"… +{len(parts) - 12} more"]
+            detail = "Order:  " + "  →  ".join(parts)
+            if info["failed"]:
+                detail += "      ⚠ not combined: " + ", ".join(os.path.basename(p) for p, _w in info["failed"])
+            self.comb_detail.set(detail)
+            state = "normal"
+        for btn in (self.btn_comb_print, self.btn_comb_open, self.btn_comb_save):
+            btn.configure(state=state)
+
+    def start_combine(self, paths, not_found=()):
+        """Combine the PDFs (search order) into ONE file and show it in the panel.  Nothing is printed yet."""
+        cfg = dict(self.cfg)
+        not_found = list(not_found)
+
+        def work():
+            info = build_combined_pdf(paths, cfg, self.progress)
+            return {"msg": "", "combined": info, "not_found": not_found}
+
+        self.run_bg(work, f"Combining {len(paths)} PDF file(s)…")
+
+    def show_combined(self, info, not_found=()):
+        self.combined = info
+        self._fill_combined_panel()
+        self._sync_combine_panel()
+        self.mark_print_results([{"path": p, "ok": False} for p, _why in info["failed"]])   # red = not combined
+        extra = ""
+        if info["failed"]:
+            extra += f"  {len(info['failed'])} file(s) could not be combined (red rows, see Print log)."
+        if not_found:
+            extra += f"  Not found: {', '.join(not_found)}."
+        if info["files"]:
+            self.set_status(f"Combined {combined_job_text(info)}.  Check it (Open), then click “Print combined "
+                            f"PDF”.{extra}")
+        else:
+            self.set_status("Nothing was combined." + extra)
+
+    def open_combined(self):
+        info = self.combined
+        if info and info.get("path") and os.path.exists(info["path"]):
+            os.startfile(info["path"])  # Windows only
+        else:
+            self.set_status("The combined PDF is gone - combine the files again.")
+
+    def save_combined(self):
+        info = self.combined
+        if not info or not info.get("path") or not os.path.exists(info["path"]):
+            return self.set_status("The combined PDF is gone - combine the files again.")
+        out = filedialog.asksaveasfilename(defaultextension=".pdf", initialfile=os.path.basename(info["path"]),
+                                           filetypes=[("PDF", "*.pdf")], title="Save the combined PDF as")
+        if out:
+            try:
+                shutil.copyfile(info["path"], out)
+                self.set_status("Combined PDF saved: " + out)
+            except OSError as exc:
+                messagebox.showerror("Invoice Printer", str(exc))
+
+    def print_combined(self):
+        """Print the combined file shown in the panel as ONE print job."""
+        info = self.combined
+        if self.busy or not info or not info.get("files"):
+            return
+        if not os.path.exists(info["path"]):
+            return self.set_status("The combined PDF is gone - combine the files again.")
+        copies = max(1, int(self.copies_var.get()))
+        self.cfg["copies"] = copies
+        save_config(self.cfg)
+        quiet = bool(self.cfg.get("pdf_quiet", True))
+        if not quiet and not messagebox.askyesno(
+                "Print combined PDF?", f"{os.path.basename(info['path'])}\n\n{combined_job_text(info)}\n\n"
+                                       f"Printer: {self.printer_label()}\nCopies: {copies}"):
+            return
+        printer = self.current_printer()
+        cfg = dict(self.cfg)
+
+        def work():
+            res = print_combined_file(info, cfg, copies, printer, "combined", self.progress)
+            if quiet:
+                return {"msg": pdf_summary(res), "print_results": res}
+            bad = [r for r in res if not r["ok"]]
+            if bad:
+                raise RuntimeError(bad[0]["error"] + "\n\nDetails are in the print log.")
+            return f"Printed the combined PDF ({len(res)} file(s))."
+
+        self.run_bg(work, f"Printing {os.path.basename(info['path'])}…")
 
     def on_pdf_options(self):
         """Checkboxes "Combine PDFs into ONE print job" and "Double-sided"."""
         self.cfg["pdf_combine_print"] = bool(self.combine_var.get())
         self.cfg["pdf_duplex"] = bool(self.duplex_var.get())
         save_config(self.cfg)
+        self._sync_combine_panel()
         text = "PDF files are printed one job each"
         if self.cfg["pdf_combine_print"]:
-            text = "PDF files are combined (in search order) and printed as ONE job"
+            text = ("PDF files are combined first (search order) and shown in the Combined PDF box; "
+                    "“Print combined PDF” then prints them as ONE job")
         if self.cfg["pdf_duplex"]:
             text += "; double-sided" + (" – a file with an odd number of pages gets a blank page after it"
                                         if self.cfg["pdf_combine_print"] else "")
@@ -2821,6 +2986,8 @@ class App:
             if quiet:
                 return self.set_status("Nothing to print – no PDF file was found.")
             return messagebox.showwarning("Nothing to print", "No invoice file was found.")
+        if pdf and self.cfg.get("pdf_combine_print", False) and len(rows) > 1:
+            return self.start_combine([h["path"] for h in rows], missing)   # combine first - nothing prints yet
         copies = max(1, int(self.copies_var.get()))
         self.cfg["copies"] = copies
         save_config(self.cfg)
@@ -3103,6 +3270,11 @@ class App:
         rows = [r for r in self.batch_rows if r["hit"]]
         if not rows:
             return
+        if self.pdf_mode() and self.cfg.get("pdf_combine_print", False) and len(rows) > 1:
+            hits = order_rows([r["hit"] for r in rows])            # same order the numbers were pasted
+            not_found = [r["number"] for r in self.batch_rows if not r["hit"]]
+            self.batch_win.destroy()
+            return self.start_combine([h["path"] for h in hits], not_found)   # combine first - nothing prints yet
         copies = max(1, int(self.copies_var.get()))
         missing = len(self.batch_rows) - len(rows)
         msg = f"Print {len(rows)} invoice(s) on {self.printer_label()}?\nCopies each: {copies}"
