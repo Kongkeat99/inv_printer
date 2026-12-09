@@ -12,6 +12,7 @@ New in v2
   * No duplicate printing    (INV + INV, INV + INV-1 ... with the same invoice no. and content -> printed once)
   * Optional courier invoice (checkbox: TRX_EXIMInvoiceFormRpt.Design is printed only when ticked)
   * Skip SG / CN sheets      (checkboxes: INV / PL sheets ending "- SG" or "- CN" are not printed when ticked)
+  * Save sheets as Excel     (only INV+PL, INV-n+PL-n, SG or CN sheets -> new .xlsx files, one per group)
 
 Requirements : Windows + Microsoft Excel (desktop) installed
 Install once : pip install pywin32 openpyxl
@@ -35,7 +36,7 @@ try:
 except Exception:  # lets the non-GUI logic be imported/tested without tkinter
     tk = None
 
-APP_VERSION = "2.4.0"                    # single source of truth - the installer reads this too
+APP_VERSION = "2.5.0"                    # single source of truth - the installer reads this too
 APP_NAME = "Invoice Printer"
 FROZEN = getattr(sys, "frozen", False)   # True when running as the packaged .exe
 
@@ -136,6 +137,9 @@ DEFAULT_CONFIG = {
     # "PL(KNITTED) - CN" are not printed.  False (default) = they are printed.
     "skip_sg_sheets": False,
     "skip_cn_sheets": False,
+    # last choice in the "Save sheets as Excel" window
+    "excel_save_groups": ["main"],        # any of "main", "numbered", "SG", "CN"
+    "excel_save_numbers": "1",            # n of INV-n / PL-n, e.g. "1" or "1,2"
 }
 
 JOB_LOCK = threading.Lock()   # only one Excel job at a time (manual, batch or auto)
@@ -1292,6 +1296,120 @@ def process_files(paths, cfg, mode, copies=1, printer="", pdf_path=None, source=
 
 
 # --------------------------------------------------------------------------
+# Save only chosen INV / PL sheets as new Excel files
+# --------------------------------------------------------------------------
+def sheet_group(name):
+    """'SG' / 'CN' for country sheets, else the variant number: '' = INV / PL, '1' = INV-1 / PL-1."""
+    for country in ("SG", "CN"):
+        if re.search(COUNTRY_SKIP[f"skip_{country.lower()}_sheets"], name, re.I):
+            return country
+    return sheet_variant(name)
+
+
+def group_suffix(group):
+    return "INV-PL" + (f"-{group}" if group else "")
+
+
+def sheets_for_groups(names, cfg, groups):
+    """{group: [sheet names]}.  The print checkboxes "Skip SG / CN" do not apply: the groups are chosen here."""
+    rules = dict(cfg, skip_sg_sheets=False, skip_cn_sheets=False, print_bkk_sheets=False)
+    picked = [n for n in pick_sheets(names, cfg.get("sheet_include", []), exclude_patterns(rules))
+              if _sheet_kind(n) != "OTHER"]
+    if not cfg.get("print_duplicates", False) and cfg.get("skip_numbered_copies", True):
+        picked = drop_numbered_copies(picked)[0]
+    return {g: [n for n in picked if sheet_group(n) == g] for g in groups}
+
+
+def _free_path(folder, stem, ext=".xlsx"):
+    """A file name that does not exist yet: nothing is ever overwritten."""
+    out, n = os.path.join(folder, stem + ext), 1
+    while os.path.exists(out):
+        n += 1
+        out = os.path.join(folder, f"{stem} ({n}){ext}")
+    return out
+
+
+def save_sheets_as_excel(paths, cfg, groups, dest, progress=None):
+    """One new .xlsx per file and group, saved in `dest`.  Sources are opened read-only.
+    Formulas that point at sheets which are NOT copied are turned into values.
+    Returns (saved paths, problem texts)."""
+    import pythoncom
+    import win32com.client
+
+    saved, problems = [], []
+    with JOB_LOCK:
+        pythoncom.CoInitialize()
+        excel = None
+        try:
+            excel = win32com.client.DispatchEx("Excel.Application")
+            excel.Visible = False
+            excel.DisplayAlerts = False
+            try:
+                excel.EnableEvents = False
+            except Exception:
+                pass
+            for i, path in enumerate(paths, 1):
+                name = os.path.basename(path)
+                wb = None
+                try:
+                    if progress:
+                        progress(f"Saving sheets of {name}  ({i}/{len(paths)})…")
+                    wb = excel.Workbooks.Open(str(path), UpdateLinks=0, ReadOnly=True)
+                    names = [ws.Name for ws in wb.Worksheets if ws.Visible == -1]
+                    per_group = sheets_for_groups(names, cfg, groups)
+                    for group, sheets in per_group.items():
+                        label = group_suffix(group)
+                        new = None
+                        try:
+                            if group not in ("", "SG", "CN"):      # INV-n: leave out blank sheets
+                                sheets = [n for n in sheets
+                                          if grid_has_data(wb.Worksheets(n).UsedRange.Value)]
+                            if not sheets:
+                                problems.append(f"{name}: no {label} sheet with data")
+                                continue
+                            before = excel.Workbooks.Count
+                            wb.Worksheets(sheets).Copy()           # together -> a new workbook
+                            if excel.Workbooks.Count != before + 1:
+                                raise RuntimeError("Excel did not create the new workbook.")
+                            new = excel.Workbooks(excel.Workbooks.Count)
+                            for link in (new.LinkSources(1) or ()):
+                                new.BreakLink(link, 1)             # 1 = Excel links -> values
+                            out = os.path.abspath(_free_path(dest, f"{Path(path).stem}_{label}"))
+                            new.SaveAs(out, FileFormat=51)         # 51 = .xlsx
+                            saved.append(out)
+                            warn = pair_warning(sheets) if group not in ("SG", "CN") else ""
+                            if warn:
+                                problems.append(f"{name}: " + warn.replace("will print", "was saved"))
+                            write_log("manual/save-xlsx", name, sheets, "", "-", "OK", "Saved: " + out)
+                        except Exception as exc:  # noqa: BLE001
+                            problems.append(f"{name} ({label}): {exc}")
+                            write_log("manual/save-xlsx", name, sheets, "", "-", "FAILED", str(exc))
+                        finally:
+                            if new is not None:
+                                try:
+                                    new.Close(SaveChanges=False)
+                                except Exception:
+                                    pass
+                except Exception as exc:  # noqa: BLE001
+                    problems.append(f"{name}: {exc}")
+                    write_log("manual/save-xlsx", name, [], "", "-", "FAILED", str(exc))
+                finally:
+                    if wb is not None:
+                        try:
+                            wb.Close(SaveChanges=False)
+                        except Exception:
+                            pass
+        finally:
+            if excel is not None:
+                try:
+                    excel.Quit()
+                except Exception:
+                    pass
+            pythoncom.CoUninitialize()
+    return saved, problems
+
+
+# --------------------------------------------------------------------------
 # Print existing PDF files (PDF mode)
 # --------------------------------------------------------------------------
 def _first_existing(paths):
@@ -1679,7 +1797,7 @@ class App:
         self.batch_rows = []
 
         root.title(f"{APP_NAME}  v{APP_VERSION}")
-        root.geometry("1000x790")
+        root.geometry("1000x820")
         root.minsize(860, 600)
         self._style()
         self._build()
@@ -1798,6 +1916,8 @@ class App:
                                                                       padx=(8, 0), pady=(6, 0))
         ttk.Button(side, text="Save all Excel + PDF…", command=self.save_all_found).grid(
             row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Button(side, text="Save sheets as Excel…", command=self.open_save_sheets).grid(
+            row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         opts = ttk.Frame(self.root)
         opts.pack(fill="x", padx=16)
         self.all_var = tk.BooleanVar(value=bool(self.cfg.get("all_variants", False)))
@@ -2296,6 +2416,78 @@ class App:
                     "any": bool(saved or skipped)}
 
         self.run_bg(work, f"Searching Excel + PDF for {len(numbers)} number(s)…")
+
+    def open_save_sheets(self):
+        """Choose sheet groups, then save them from the selected rows (all found rows if none) as .xlsx."""
+        if self.busy:
+            return messagebox.showinfo("Save sheets", "Another job is still running.")
+        if self.pdf_mode():
+            return messagebox.showinfo("Save sheets", "Untick “Print PDF files” first, then search again.")
+        rows = self.selected_items() or list(self.results)
+        paths = list(dict.fromkeys(h["path"] for h in rows if h.get("path")))
+        if not paths:
+            return messagebox.showwarning("Save sheets", "Search an invoice number first.")
+
+        win = tk.Toplevel(self.root)
+        win.title("Save sheets as Excel")
+        win.transient(self.root)
+        win.grab_set()
+        frm = ttk.Frame(win, padding=16)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=f"{len(paths)} file(s). Each ticked group is saved as its own Excel file.").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        last = self.cfg.get("excel_save_groups", ["main"])
+        vars_ = {}
+        for r, (key, text) in enumerate((("main", "INV + PL"), ("numbered", "INV-n + PL-n,  n ="),
+                                         ("SG", "INV + PL - SG"), ("CN", "INV + PL - CN")), 1):
+            vars_[key] = tk.BooleanVar(value=key in last)
+            ttk.Checkbutton(frm, text=text, variable=vars_[key]).grid(row=r, column=0, sticky="w", pady=2)
+        numbers_var = tk.StringVar(value=self.cfg.get("excel_save_numbers", "1"))
+        ttk.Entry(frm, textvariable=numbers_var, width=10).grid(row=2, column=1, sticky="w", padx=(8, 0))
+
+        def start():
+            chosen = [k for k, v in vars_.items() if v.get()]
+            if not chosen:
+                return messagebox.showwarning("Save sheets", "Tick at least one group.", parent=win)
+            groups = []
+            for key in chosen:
+                if key == "main":
+                    groups.append("")
+                elif key == "numbered":
+                    nums = [x.lstrip("-") for x in re.split(r"[,;\s]+", numbers_var.get().strip()) if x]
+                    if not nums or not all(x.isdigit() for x in nums):
+                        return messagebox.showwarning("Save sheets", "Type n as 1 or 1,2", parent=win)
+                    groups += nums
+                else:
+                    groups.append(key)
+            dest = filedialog.askdirectory(title="Save the Excel files to…", parent=win,
+                                           initialdir=self.cfg.get("save_folder") or None)
+            if not dest:
+                return
+            self.cfg["excel_save_groups"] = chosen
+            self.cfg["excel_save_numbers"] = numbers_var.get().strip()
+            self.cfg["save_folder"] = dest
+            save_config(self.cfg)
+            cfg = dict(self.cfg)
+            win.destroy()
+
+            def work():
+                saved, problems = save_sheets_as_excel(paths, cfg, list(dict.fromkeys(groups)),
+                                                       dest, self.progress)
+                msg = f"Saved {len(saved)} Excel file(s)."
+                lines = [msg] + [os.path.basename(f) for f in saved[:15]]
+                if len(saved) > 15:
+                    lines.append(f"… and {len(saved) - 15} more")
+                if problems:
+                    lines += ["", "Notes:"] + [f"• {t}" for t in problems[:15]]
+                    if len(problems) > 15:
+                        lines.append(f"… and {len(problems) - 15} more")
+                return {"msg": msg, "report": "\n".join(lines), "folder": dest, "any": bool(saved)}
+
+            self.run_bg(work, "Saving sheets as Excel…")
+
+        ttk.Button(frm, text="Choose folder and save", style="Primary.TButton", command=start).grid(
+            row=5, column=0, columnspan=2, sticky="e", pady=(12, 0))
 
     def show_save_result(self, info):
         if not info["any"]:
