@@ -104,6 +104,13 @@ DEFAULT_CONFIG = {
     # without its own error windows.  Result = status bar + green / red rows in the list + the print log.
     # False = the old behaviour (confirmation and result dialogs).
     "pdf_quiet": True,
+    # COMBINE (checkbox "Combine into ONE print job", PDF mode): the PDFs are merged, in search order, into one temporary
+    # PDF (kept in <app folder>/combined_print/) and sent as a single print job - one printer PIN / code prompt.
+    "pdf_combine_print": False,
+    # DOUBLE-SIDED (checkbox): SumatraPDF prints duplex.  In a combined job every file with an ODD number of pages gets
+    # one blank page after it, so the next file starts on a new sheet (front side), not on the back of the last one.
+    "pdf_duplex": False,
+    "pdf_duplex_mode": "duplexlong",     # "duplexlong" = flip on the long edge (portrait), "duplexshort" = short edge
     "pdf_sumatra_silent": False,         # True = hide SumatraPDF's own error messages (always on while pdf_quiet is True)
     "pdf_sumatra_extra": "",             # extra SumatraPDF -print-settings, e.g. "fit" or "fit,monochrome" ("" = none)
     "pdf_viewer_path": "",               # optional: full path of SumatraPDF.exe / AcroRd32.exe; "" = auto-detect
@@ -498,6 +505,9 @@ def pdf_summary(res, missing=()):
     if bad:
         why = "; ".join(f"{r['name']}: {r['error']}" for r in bad[:3])
         text += f" – {len(bad)} FAILED: {why[:300]}  (details: Print log)"
+    job = next((r["combined"] for r in res if r.get("combined")), "")
+    if job:
+        text += f"  ({job})"
     if missing:
         text += f"  |  not found: {', '.join(missing)}"
     return text
@@ -1503,7 +1513,9 @@ def build_pdf_print_command(kind, exe, path, printer, copies, cfg=None):
     if kind == "sumatra":
         cmd = [exe, "-print-to", printer] if printer else [exe, "-print-to-default"]
         cfg = cfg or {}
-        settings = ",".join(x for x in ((cfg.get("pdf_sumatra_extra") or "").strip(), f"{max(1, int(copies))}x") if x)
+        duplex = (cfg.get("pdf_duplex_mode") or "duplexlong") if cfg.get("pdf_duplex", False) else ""
+        settings = ",".join(x for x in ((cfg.get("pdf_sumatra_extra") or "").strip(), duplex,
+                                        f"{max(1, int(copies))}x") if x)
         cmd += ["-print-settings", settings]
         if cfg.get("pdf_sumatra_silent", False) or cfg.get("pdf_quiet", True):
             cmd.append("-silent")
@@ -1668,11 +1680,87 @@ def print_pdf_files(paths, cfg, copies=1, printer="", source="manual", progress=
     return results
 
 
+def print_pdf_combined(paths, cfg, copies=1, printer="", source="manual", progress=None):
+    """Print several PDF files as ONE print job (one spool job, one printer PIN / code prompt).
+    The files are merged in the given order (= search order) into one PDF in <app folder>/combined_print/.
+    With cfg["pdf_duplex"] a file with an odd number of pages gets a blank page after it, so each file starts on a
+    new sheet when the job is printed double-sided.  A file that cannot be read is skipped and reported.
+    Same result shape as print_pdf_files: one dict per source file (every file is written to the print log)."""
+    import time
+    tag = f"{source}/print-pdf-combined"
+    results = []
+
+    def log(path, ok, msg="", job=""):
+        name = os.path.basename(path)
+        write_log(tag, name, ["PDF file (combined)"], copies, printer, "OK" if ok else "FAILED", msg)
+        results.append({"path": path, "name": name, "ok": ok, "sheets": ["PDF file (combined)"], "error": msg,
+                        "combined": job})
+
+    with JOB_LOCK:
+        todo = []
+        for p in paths:
+            if os.path.isfile(p):
+                todo.append(p)
+            else:
+                log(p, False, "File not found: " + p)
+        if not todo:
+            return results
+        folder = APP_DIR / "combined_print"
+        out = str(folder / f"Combined_{datetime.now():%Y%m%d_%H%M%S}.pdf")
+        stats = {}
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            for old in folder.glob("Combined_*.pdf"):          # keep only the last two days
+                try:
+                    if old.stat().st_mtime < time.time() - 2 * 86400:
+                        old.unlink()
+                except OSError:
+                    pass
+            if progress:
+                progress(f"Combining {len(todo)} PDF file(s) into one print job…")
+            duplex = bool(cfg.get("pdf_duplex", False))
+            merge_pdfs(todo, out, pad_odd=duplex, stats=stats)
+            bad = dict(stats.get("failed", []))
+            good = [p for p in todo if p not in bad]
+            for p, why in bad.items():
+                log(p, False, "Not printed - the PDF could not be read: " + why)
+            if not good:
+                return results
+            kind, exe = find_pdf_viewer(cfg)
+            job = (f"1 print job, {len(good)} file(s), {stats['pages']} page(s)"
+                   + (f" incl. {stats['blank']} blank" if stats["blank"] else ""))
+            if progress:
+                progress(f"Printing {job}…")
+            sent = _print_one_pdf(kind, exe, out, printer, copies, cfg)
+            note = f"{job}: {os.path.basename(out)} | {sent}"
+            if duplex and kind != "sumatra":
+                note += " | double-sided needs SumatraPDF - the printer's own default is used"
+            for p in good:
+                log(p, True, note, job)
+        except Exception as exc:  # noqa: BLE001
+            done = {r["path"] for r in results}
+            for p in todo:
+                if p not in done:
+                    log(p, False, str(exc))
+    return results
+
+
+def print_pdfs(paths, cfg, copies=1, printer="", source="manual", progress=None):
+    """PDF files -> one print job each, or ONE combined job when the checkbox "Combine into ONE print job" is on."""
+    if cfg.get("pdf_combine_print", False) and len(paths) > 1:
+        return print_pdf_combined(paths, cfg, copies, printer, source, progress)
+    return print_pdf_files(paths, cfg, copies, printer, source, progress)
+
+
 # --------------------------------------------------------------------------
 # Combine many PDFs into ONE (so you print a single file instead of N jobs)
 # --------------------------------------------------------------------------
-def merge_pdfs(pdf_files, out_path, titles=None):
+def merge_pdfs(pdf_files, out_path, titles=None, pad_odd=False, stats=None):
     """Merge pdf_files (in order) into out_path. Adds one bookmark per source file.
+    pad_odd=True : a file with an ODD number of pages gets one blank page after it (same size as its last page), so
+                   when the result is printed double-sided the next file starts on a new sheet, front side.
+    stats (dict) : when given, a file that cannot be read (damaged / password-protected) is SKIPPED instead of
+                   stopping everything; stats is filled with  pages, blank (blank pages added), failed [(file, error)].
     Needs:  pip install pypdf"""
     try:
         from pypdf import PdfWriter, PdfReader
@@ -1683,18 +1771,40 @@ def merge_pdfs(pdf_files, out_path, titles=None):
             raise RuntimeError("Combining PDFs needs the 'pypdf' package, which is missing from this build.\n"
                                "Developers: run   pip install pypdf   and rebuild.")
     writer = PdfWriter()
+    blanks, failed = 0, []
     for n, f in enumerate(pdf_files):
-        reader = PdfReader(str(f))
+        try:
+            reader = PdfReader(str(f))
+            if getattr(reader, "is_encrypted", False) and not reader.decrypt(""):
+                raise RuntimeError("password-protected PDF")
+            pages = list(reader.pages)          # read everything first: a bad file adds nothing
+        except Exception as exc:  # noqa: BLE001
+            if stats is None:
+                raise
+            failed.append((f, str(exc)))
+            continue
         first = len(writer.pages)
-        for page in reader.pages:
+        for page in pages:
             writer.add_page(page)
-        if len(reader.pages):
+        if pages:
             try:
                 writer.add_outline_item((titles[n] if titles else Path(f).stem), first)
             except Exception:
                 pass
+            if pad_odd and len(pages) % 2 == 1:
+                last = pages[-1]
+                width, height = float(last.mediabox.width), float(last.mediabox.height)
+                try:
+                    if int(last.rotation) % 180:        # page is shown rotated -> blank page must match
+                        width, height = height, width
+                except Exception:
+                    pass
+                writer.add_blank_page(width, height)
+                blanks += 1
     with open(out_path, "wb") as fh:
         writer.write(fh)
+    if stats is not None:
+        stats.update(pages=len(writer.pages), blank=blanks, failed=failed)
     return len(writer.pages)
 
 
@@ -2004,6 +2114,17 @@ class App:
         self.cn_chk = ttk.Checkbutton(opts5, text="Skip CN sheets (INV / PL … - CN)",
                                       variable=self.cn_var, command=self.on_country_toggle)
         self.cn_chk.pack(side="left", padx=(20, 0))
+        # own row (PDF mode only): ONE combined print job, double-sided
+        opts6 = ttk.Frame(self.root)
+        opts6.pack(fill="x", padx=16)
+        self.combine_var = tk.BooleanVar(value=bool(self.cfg.get("pdf_combine_print", False)))
+        self.combine_chk = ttk.Checkbutton(opts6, text="Combine PDFs into ONE print job",
+                                           variable=self.combine_var, command=self.on_pdf_options)
+        self.combine_chk.pack(side="left")
+        self.duplex_var = tk.BooleanVar(value=bool(self.cfg.get("pdf_duplex", False)))
+        self.duplex_chk = ttk.Checkbutton(opts6, text="Double-sided (blank page after a file with odd pages)",
+                                          variable=self.duplex_var, command=self.on_pdf_options)
+        self.duplex_chk.pack(side="left", padx=(20, 0))
         self.pdf_var = tk.BooleanVar(value=bool(self.cfg.get("print_pdf_files", False)))
         ttk.Checkbutton(opts, text="Print PDF files (search .pdf) instead of Excel",
                         variable=self.pdf_var, command=self.on_pdf_toggle).pack(side="left", padx=(20, 0))
@@ -2043,6 +2164,7 @@ class App:
             self.bkk_chk.configure(state="disabled")
             self.sg_chk.configure(state="disabled")
             self.cn_chk.configure(state="disabled")
+        self._sync_pdf_opts()
         self.btn_print.pack(side="left")
         self.btn_print_all = ttk.Button(actions, text="Print ALL found", command=self.do_print_many,
                                         state="disabled")
@@ -2289,6 +2411,7 @@ class App:
         self.cfg["print_pdf_files"] = self.pdf_mode()
         save_config(self.cfg)
         self.btn_print.configure(text=self.print_btn_text())
+        self._sync_pdf_opts()
         try:
             self.all_chk.configure(state="disabled" if self.pdf_mode() else "normal")
             self.dup_chk.configure(state="disabled" if self.pdf_mode() else "normal")
@@ -2306,6 +2429,25 @@ class App:
                         else "Excel mode: printing the INV and PL sheets.")
         if self.get_query():
             self.search()
+
+    def _sync_pdf_opts(self):
+        """The combine / double-sided checkboxes only work on PDF files."""
+        state = "normal" if self.pdf_mode() else "disabled"
+        for chk in (self.combine_chk, self.duplex_chk):
+            chk.configure(state=state)
+
+    def on_pdf_options(self):
+        """Checkboxes "Combine PDFs into ONE print job" and "Double-sided"."""
+        self.cfg["pdf_combine_print"] = bool(self.combine_var.get())
+        self.cfg["pdf_duplex"] = bool(self.duplex_var.get())
+        save_config(self.cfg)
+        text = "PDF files are printed one job each"
+        if self.cfg["pdf_combine_print"]:
+            text = "PDF files are combined (in search order) and printed as ONE job"
+        if self.cfg["pdf_duplex"]:
+            text += "; double-sided" + (" – a file with an odd number of pages gets a blank page after it"
+                                        if self.cfg["pdf_combine_print"] else "")
+        self.set_status(text + ".")
 
     def on_all_toggle(self):
         self.cfg["all_variants"] = bool(self.all_var.get())
@@ -2706,7 +2848,7 @@ class App:
 
         def work():
             if pdf:
-                res = print_pdf_files(paths, self.cfg, copies, printer, "print-all", self.progress)
+                res = print_pdfs(paths, self.cfg, copies, printer, "print-all", self.progress)
                 if quiet:                # no pop-up: status bar + coloured rows + print log
                     return {"msg": pdf_summary(res, missing), "print_results": res}
             else:
@@ -2982,7 +3124,7 @@ class App:
 
         def work():
             if pdf:
-                res = print_pdf_files(paths, self.cfg, copies, printer, "batch", self.progress)
+                res = print_pdfs(paths, self.cfg, copies, printer, "batch", self.progress)
                 if quiet:                # no pop-up: status bar + coloured rows + print log
                     return {"msg": pdf_summary(res, not_found), "print_results": res}
             else:
