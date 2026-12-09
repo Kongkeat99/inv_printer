@@ -11,6 +11,7 @@ New in v2
   * Conditional print        (INV-1 / PL-1 / INV-2 / PL-2 are printed ONLY when the sheet has line data)
   * No duplicate printing    (INV + INV, INV + INV-1 ... with the same invoice no. and content -> printed once)
   * Optional courier invoice (checkbox: TRX_EXIMInvoiceFormRpt.Design is printed only when ticked)
+  * Skip SG / CN sheets      (checkboxes: INV / PL sheets ending "- SG" or "- CN" are not printed when ticked)
 
 Requirements : Windows + Microsoft Excel (desktop) installed
 Install once : pip install pywin32 openpyxl
@@ -34,7 +35,7 @@ try:
 except Exception:  # lets the non-GUI logic be imported/tested without tkinter
     tk = None
 
-APP_VERSION = "2.3.0"                    # single source of truth - the installer reads this too
+APP_VERSION = "2.4.0"                    # single source of truth - the installer reads this too
 APP_NAME = "Invoice Printer"
 FROZEN = getattr(sys, "frozen", False)   # True when running as the packaged .exe
 
@@ -131,6 +132,10 @@ DEFAULT_CONFIG = {
     # checkbox "Also print INV.BKK sheet": True = the Bangkok invoice sheet (INV.BKK) is printed with INV + PL.
     # False (default) = any pattern of "sheet_exclude" that mentions BKK keeps it out.
     "print_bkk_sheets": False,
+    # checkboxes "Skip SG sheets" / "Skip CN sheets": True = sheets such as "INV(KNITTED) - SG" /
+    # "PL(KNITTED) - CN" are not printed.  False (default) = they are printed.
+    "skip_sg_sheets": False,
+    "skip_cn_sheets": False,
 }
 
 JOB_LOCK = threading.Lock()   # only one Excel job at a time (manual, batch or auto)
@@ -561,12 +566,21 @@ def pick_sheets(names, include, exclude):
             if not any(r.search(n) for r in exc) and any(r.search(n) for r in inc)]
 
 
+# config key -> sheet-name pattern. SG / CN must stand alone (not be part of a longer word).
+COUNTRY_SKIP = {
+    "skip_sg_sheets": r"(?<![A-Za-z])SG(?![A-Za-z])",
+    "skip_cn_sheets": r"(?<![A-Za-z])CN(?![A-Za-z])",
+}
+
+
 def exclude_patterns(cfg):
     """sheet_exclude, minus the patterns that mention BKK when the checkbox "Also print INV.BKK sheet"
-    (cfg['print_bkk_sheets']) is on.  Everything else in sheet_exclude (e.g. ^ERP) still applies."""
+    (cfg['print_bkk_sheets']) is on.  Everything else in sheet_exclude (e.g. ^ERP) still applies.
+    Plus the SG / CN patterns when their "Skip" checkbox is on."""
     exc = list(cfg.get("sheet_exclude", []))
     if cfg.get("print_bkk_sheets", False):
         exc = [p for p in exc if "bkk" not in str(p).lower()]
+    exc += [pattern for key, pattern in COUNTRY_SKIP.items() if cfg.get(key, False)]
     return exc
 
 
@@ -1665,7 +1679,7 @@ class App:
         self.batch_rows = []
 
         root.title(f"{APP_NAME}  v{APP_VERSION}")
-        root.geometry("1000x760")
+        root.geometry("1000x790")
         root.minsize(860, 600)
         self._style()
         self._build()
@@ -1814,6 +1828,17 @@ class App:
             opts4, text="Also print INV.BKK sheet (Bangkok invoice) – off = this sheet is not printed",
             variable=self.bkk_var, command=self.on_bkk_toggle)
         self.bkk_chk.pack(side="left")
+        # own row: leave out the SG / CN sheets
+        opts5 = ttk.Frame(self.root)
+        opts5.pack(fill="x", padx=16)
+        self.sg_var = tk.BooleanVar(value=bool(self.cfg.get("skip_sg_sheets", False)))
+        self.sg_chk = ttk.Checkbutton(opts5, text="Skip SG sheets (INV / PL … - SG)",
+                                      variable=self.sg_var, command=self.on_country_toggle)
+        self.sg_chk.pack(side="left")
+        self.cn_var = tk.BooleanVar(value=bool(self.cfg.get("skip_cn_sheets", False)))
+        self.cn_chk = ttk.Checkbutton(opts5, text="Skip CN sheets (INV / PL … - CN)",
+                                      variable=self.cn_var, command=self.on_country_toggle)
+        self.cn_chk.pack(side="left", padx=(20, 0))
         self.pdf_var = tk.BooleanVar(value=bool(self.cfg.get("print_pdf_files", False)))
         ttk.Checkbutton(opts, text="Print PDF files (search .pdf) instead of Excel",
                         variable=self.pdf_var, command=self.on_pdf_toggle).pack(side="left", padx=(20, 0))
@@ -1851,6 +1876,8 @@ class App:
             self.dup_chk.configure(state="disabled")
             self.scaled_chk.configure(state="disabled")
             self.bkk_chk.configure(state="disabled")
+            self.sg_chk.configure(state="disabled")
+            self.cn_chk.configure(state="disabled")
         self.btn_print.pack(side="left")
         self.btn_print_all = ttk.Button(actions, text="Print ALL found", command=self.do_print_many,
                                         state="disabled")
@@ -2089,6 +2116,8 @@ class App:
             self.dup_chk.configure(state="disabled" if self.pdf_mode() else "normal")
             self.scaled_chk.configure(state="disabled" if self.pdf_mode() else "normal")
             self.bkk_chk.configure(state="disabled" if self.pdf_mode() else "normal")
+            self.sg_chk.configure(state="disabled" if self.pdf_mode() else "normal")
+            self.cn_chk.configure(state="disabled" if self.pdf_mode() else "normal")
         except Exception:
             pass
         self.results = []
@@ -2125,6 +2154,15 @@ class App:
     def on_bkk_toggle(self):
         """Checkbox "Also print INV.BKK sheet": INV.BKK is printed (with INV + PL) only when ticked."""
         self.cfg["print_bkk_sheets"] = bool(self.bkk_var.get())
+        save_config(self.cfg)
+        self.plan.clear()          # cached plans were built with the old rule
+        if self.get_query():
+            self.search()
+
+    def on_country_toggle(self):
+        """Checkboxes "Skip SG sheets" / "Skip CN sheets"."""
+        self.cfg["skip_sg_sheets"] = bool(self.sg_var.get())
+        self.cfg["skip_cn_sheets"] = bool(self.cn_var.get())
         save_config(self.cfg)
         self.plan.clear()          # cached plans were built with the old rule
         if self.get_query():
