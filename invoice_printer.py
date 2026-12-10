@@ -152,6 +152,10 @@ DEFAULT_CONFIG = {
     "skip_sg_sheets": False,
     "skip_cn_sheets": False,
     # last choice in the "Save sheets as Excel" window
+    # checkbox "Save newest version only": when several found files have the same name apart from a date / version /
+    # "(2)" - e.g. SI-400105-DE-all-sample-20261001.xlsx and ...-20261108.xlsx - the Save buttons keep only the most
+    # recently modified one.  False = save every file that was found.
+    "save_latest_only": True,
     "excel_save_groups": ["main"],        # any of "main", "numbered", "SG", "CN"
     "excel_save_numbers": "1",            # n of INV-n / PL-n, e.g. "1" or "1,2"
 }
@@ -480,6 +484,46 @@ def save_found_files(found, dest, progress=None):
         except OSError as exc:
             failed.append((h["name"], str(exc)))
     return saved, skipped, failed
+
+
+# "Same file, different version": the name differs only by a trailing date (20261001, 2026-10-01, 01-10-2026,
+# optionally with a time), a version (v2) or an Excel copy number "(2)".  A bare 6-digit number is NOT treated as a date
+# (it is usually part of an invoice number, e.g. SI-400105 vs SI-400106 are different files).
+_DATE_PART = (r"(?:(?:19|20)\d{2}[-_.]?(?:0[1-9]|1[0-2])[-_.]?(?:0[1-9]|[12]\d|3[01])"
+              r"|(?:0[1-9]|[12]\d|3[01])[-_.](?:0[1-9]|1[0-2])[-_.](?:19|20)\d{2})(?:[ _-]?\d{4}(?:\d{2})?)?")
+_VERSION_TAIL_RE = re.compile(r"(?:[\s._-]*(?:" + _DATE_PART + r"|\(\d+\)|v\d+(?:\.\d+)?|copy))+$", re.I)
+
+
+def version_key(name):
+    """'SI-400105-DE-all-sample-20261001.xlsx' and '...-20261108.xlsx' -> the same key (version part removed)."""
+    stem, ext = os.path.splitext(name)
+    base = _VERSION_TAIL_RE.sub("", stem).strip(" ._-")
+    return re.sub(r"\s+", "", (base or stem).lower()) + ext.lower()
+
+
+def pick_latest(hits):
+    """Files with the same version_key (any folder) -> only the most recently modified one is kept.
+    Returns (kept, older): kept keeps the original order; older = [(older hit, the hit that replaces it)]."""
+    groups = {}
+    for h in hits:
+        groups.setdefault(version_key(h["name"]), []).append(h)
+    best = {k: max(g, key=lambda h: (h.get("mtime", 0), h["name"].lower())) for k, g in groups.items()}
+    kept = [h for h in hits if best[version_key(h["name"])] is h]
+    older = [(h, best[version_key(h["name"])]) for h in hits if best[version_key(h["name"])] is not h]
+    return kept, older
+
+
+def keep_latest_only(found):
+    """Apply pick_latest to the result of find_all_files (in place).  Returns [(older hit, newer hit)] without repeats."""
+    out, seen = [], set()
+    for per_number in found.values():
+        for n, hits in per_number.items():
+            per_number[n], older = pick_latest(hits)
+            for old, new in older:
+                if old["path"] not in seen:
+                    seen.add(old["path"])
+                    out.append((old, new))
+    return out
 
 
 def order_rows(rows, numbers=None):
@@ -2180,6 +2224,9 @@ class App:
             row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Button(side, text="Save sheets as Excel…", command=self.open_save_sheets).grid(
             row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.latest_var = tk.BooleanVar(value=bool(self.cfg.get("save_latest_only", True)))
+        ttk.Checkbutton(side, text="Save newest version only", variable=self.latest_var,
+                        command=self.on_latest_toggle).grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
         opts = ttk.Frame(self.root)
         opts.pack(fill="x", padx=16)
         self.all_var = tk.BooleanVar(value=bool(self.cfg.get("all_variants", False)))
@@ -2815,6 +2862,14 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def on_latest_toggle(self):
+        """Checkbox "Save newest version only" (used by both Save buttons)."""
+        self.cfg["save_latest_only"] = bool(self.latest_var.get())
+        save_config(self.cfg)
+        self.set_status("Saving: only the most recently modified file of each same-name group (names that differ only "
+                        "by a date, version or “(2)”, e.g. …-20261001 and …-20261108)." if self.cfg["save_latest_only"]
+                        else "Saving: every file that was found, including older versions.")
+
     def save_all_found(self):
         """Search the numbers in the box for Excel AND PDF files and copy every match to a chosen folder."""
         if self.busy:
@@ -2835,14 +2890,23 @@ class App:
         self.cfg["save_folder"] = dest
         save_config(self.cfg)
         cfg = dict(self.cfg)
+        latest = bool(self.latest_var.get())          # read here (GUI thread)
 
         def work():
             found = find_all_files(root_dir, numbers, cfg, skip_dir=dest)
+            older = keep_latest_only(found) if latest else []     # same name, older date / version -> not saved
             saved, skipped, failed = save_found_files(found, dest, self.progress)
             msg = f"Saved {len(saved)} file(s)."
             if skipped:
                 msg += f"  {len(skipped)} already there."
+            if older:
+                msg += f"  {len(older)} older version(s) not saved."
             lines = [msg]
+            if older:
+                stamp = lambda h: datetime.fromtimestamp(h["mtime"]).strftime("%d/%m/%Y %H:%M") if h["mtime"] else "?"
+                lines.append("Older versions NOT saved (newest version of each file was saved):\n" + "\n".join(
+                    f"• {old['name']}  ({stamp(old)})   →   kept {new['name']}  ({stamp(new)})"
+                    for old, new in older[:15]) + (f"\n… and {len(older) - 15} more" if len(older) > 15 else ""))
             for kind, per_number in found.items():
                 missing = [n for n in numbers if not per_number.get(n)]
                 if missing:
@@ -2860,7 +2924,11 @@ class App:
             return messagebox.showinfo("Save sheets", "Another job is still running.")
         if self.pdf_mode():
             return messagebox.showinfo("Save sheets", "Untick “Print PDF files” first, then search again.")
-        rows = self.selected_items() or list(self.results)
+        rows = self.selected_items()
+        if not rows:                                   # nothing selected -> all found rows
+            rows = [h for h in self.results if h.get("path")]
+            if self.latest_var.get():                  # ... but only the newest version of same-name files
+                rows = pick_latest(rows)[0]
         paths = list(dict.fromkeys(h["path"] for h in rows if h.get("path")))
         if not paths:
             return messagebox.showwarning("Save sheets", "Search an invoice number first.")
