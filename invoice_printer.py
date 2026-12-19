@@ -12,7 +12,7 @@ New in v2
   * No duplicate printing    (INV + INV, INV + INV-1 ... with the same invoice no. and content -> printed once)
   * Optional courier invoice (checkbox: TRX_EXIMInvoiceFormRpt.Design is printed only when ticked)
   * Skip SG / CN sheets      (checkboxes: INV / PL sheets ending "- SG" or "- CN" are not printed when ticked)
-  * Save sheets as Excel     (only INV+PL, INV-n+PL-n, SG or CN sheets -> new .xlsx files, one per group)
+  * Save sheets as Excel     (only INV+PL, INV-n+PL-n, SG, CN or VN sheets -> new .xlsx files, one per group)
 
 Requirements : Windows + Microsoft Excel (desktop) installed
 Install once : pip install pywin32 openpyxl
@@ -151,12 +151,13 @@ DEFAULT_CONFIG = {
     # "PL(KNITTED) - CN" are not printed.  False (default) = they are printed.
     "skip_sg_sheets": False,
     "skip_cn_sheets": False,
+    "skip_vn_sheets": False,              # VN sheets: only used to recognise the group "INV + PL - VN" when saving
     # last choice in the "Save sheets as Excel" window
     # checkbox "Save newest version only": when several found files have the same name apart from a date / version /
     # "(2)" - e.g. SI-400105-DE-all-sample-20261001.xlsx and ...-20261108.xlsx - the Save buttons keep only the most
     # recently modified one.  False = save every file that was found.
     "save_latest_only": True,
-    "excel_save_groups": ["main"],        # any of "main", "numbered", "SG", "CN"
+    "excel_save_groups": ["main"],        # any of "main", "numbered", "SG", "CN", "VN"
     "excel_save_numbers": "1",            # n of INV-n / PL-n, e.g. "1" or "1,2"
 }
 
@@ -666,6 +667,7 @@ def pick_sheets(names, include, exclude):
 COUNTRY_SKIP = {
     "skip_sg_sheets": r"(?<![A-Za-z])SG(?![A-Za-z])",
     "skip_cn_sheets": r"(?<![A-Za-z])CN(?![A-Za-z])",
+    "skip_vn_sheets": r"(?<![A-Za-z])VN(?![A-Za-z])",
 }
 
 
@@ -1406,8 +1408,8 @@ def process_files(paths, cfg, mode, copies=1, printer="", pdf_path=None, source=
 # Save only chosen INV / PL sheets as new Excel files
 # --------------------------------------------------------------------------
 def sheet_group(name):
-    """'SG' / 'CN' for country sheets, else the variant number: '' = INV / PL, '1' = INV-1 / PL-1."""
-    for country in ("SG", "CN"):
+    """'SG' / 'CN' / 'VN' for country sheets, else the variant number: '' = INV / PL, '1' = INV-1 / PL-1."""
+    for country in ("SG", "CN", "VN"):
         if re.search(COUNTRY_SKIP[f"skip_{country.lower()}_sheets"], name, re.I):
             return country
     return sheet_variant(name)
@@ -1419,7 +1421,7 @@ def group_suffix(group):
 
 def sheets_for_groups(names, cfg, groups):
     """{group: [sheet names]}.  The print checkboxes "Skip SG / CN" do not apply: the groups are chosen here."""
-    rules = dict(cfg, skip_sg_sheets=False, skip_cn_sheets=False, print_bkk_sheets=False)
+    rules = dict(cfg, skip_sg_sheets=False, skip_cn_sheets=False, skip_vn_sheets=False, print_bkk_sheets=False)
     picked = [n for n in pick_sheets(names, cfg.get("sheet_include", []), exclude_patterns(rules))
               if _sheet_kind(n) != "OTHER"]
     if not cfg.get("print_duplicates", False) and cfg.get("skip_numbered_copies", True):
@@ -1468,7 +1470,7 @@ def save_sheets_as_excel(paths, cfg, groups, dest, progress=None):
                         label = group_suffix(group)
                         new = None
                         try:
-                            if group not in ("", "SG", "CN"):      # INV-n: leave out blank sheets
+                            if group not in ("", "SG", "CN", "VN"):  # INV-n: leave out blank sheets
                                 sheets = [n for n in sheets
                                           if grid_has_data(sheet_head_grid(wb.Worksheets(n)))]
                             if not sheets:
@@ -1484,7 +1486,7 @@ def save_sheets_as_excel(paths, cfg, groups, dest, progress=None):
                             out = os.path.abspath(_free_path(dest, f"{Path(path).stem}_{label}"))
                             new.SaveAs(out, FileFormat=51)         # 51 = .xlsx
                             saved.append(out)
-                            warn = pair_warning(sheets) if group not in ("SG", "CN") else ""
+                            warn = pair_warning(sheets) if group not in ("SG", "CN", "VN") else ""
                             if warn:
                                 problems.append(f"{name}: " + warn.replace("will print", "was saved"))
                             write_log("manual/save-xlsx", name, sheets, "", "-", "OK", "Saved: " + out)
@@ -2944,7 +2946,8 @@ class App:
         last = self.cfg.get("excel_save_groups", ["main"])
         vars_ = {}
         for r, (key, text) in enumerate((("main", "INV + PL"), ("numbered", "INV-n + PL-n,  n ="),
-                                         ("SG", "INV + PL - SG"), ("CN", "INV + PL - CN")), 1):
+                                         ("SG", "INV + PL - SG"), ("CN", "INV + PL - CN"),
+                                         ("VN", "INV + PL - VN")), 1):
             vars_[key] = tk.BooleanVar(value=key in last)
             ttk.Checkbutton(frm, text=text, variable=vars_[key]).grid(row=r, column=0, sticky="w", pady=2)
         numbers_var = tk.StringVar(value=self.cfg.get("excel_save_numbers", "1"))
@@ -2992,7 +2995,7 @@ class App:
             self.run_bg(work, "Saving sheets as Excel…")
 
         ttk.Button(frm, text="Choose folder and save", style="Primary.TButton", command=start).grid(
-            row=5, column=0, columnspan=2, sticky="e", pady=(12, 0))
+            row=6, column=0, columnspan=2, sticky="e", pady=(12, 0))
 
     def show_save_result(self, info):
         if not info["any"]:
