@@ -11,7 +11,7 @@ New in v2
   * Conditional print        (INV-1 / PL-1 / INV-2 / PL-2 are printed ONLY when the sheet has line data)
   * No duplicate printing    (INV + INV, INV + INV-1 ... with the same invoice no. and content -> printed once)
   * Optional courier invoice (checkbox: TRX_EXIMInvoiceFormRpt.Design is printed only when ticked)
-  * Skip SG / CN sheets      (checkboxes: INV / PL sheets ending "- SG" or "- CN" are not printed when ticked)
+  * Skip SG / CN / VN sheets (checkboxes: INV / PL sheets ending "- SG", "- CN" or "- VN" are not printed when ticked)
   * Save sheets as Excel     (only INV+PL, INV-n+PL-n, SG, CN or VN sheets -> new .xlsx files, one per group)
 
 Requirements : Windows + Microsoft Excel (desktop) installed
@@ -147,11 +147,11 @@ DEFAULT_CONFIG = {
     # checkbox "Also print INV.BKK sheet": True = the Bangkok invoice sheet (INV.BKK) is printed with INV + PL.
     # False (default) = any pattern of "sheet_exclude" that mentions BKK keeps it out.
     "print_bkk_sheets": False,
-    # checkboxes "Skip SG sheets" / "Skip CN sheets": True = sheets such as "INV(KNITTED) - SG" /
+    # checkboxes "Skip SG sheets" / "Skip CN sheets" / "Skip VN sheets": True = sheets such as "INV(KNITTED) - SG" /
     # "PL(KNITTED) - CN" are not printed.  False (default) = they are printed.
     "skip_sg_sheets": False,
     "skip_cn_sheets": False,
-    "skip_vn_sheets": False,              # VN sheets: only used to recognise the group "INV + PL - VN" when saving
+    "skip_vn_sheets": False,
     # last choice in the "Save sheets as Excel" window
     # checkbox "Save newest version only": when several found files have the same name apart from a date / version /
     # "(2)" - e.g. SI-400105-DE-all-sample-20261001.xlsx and ...-20261108.xlsx - the Save buttons keep only the most
@@ -1420,7 +1420,7 @@ def group_suffix(group):
 
 
 def sheets_for_groups(names, cfg, groups):
-    """{group: [sheet names]}.  The print checkboxes "Skip SG / CN" do not apply: the groups are chosen here."""
+    """{group: [sheet names]}.  The print checkboxes "Skip SG / CN / VN" do not apply: the groups are chosen here."""
     rules = dict(cfg, skip_sg_sheets=False, skip_cn_sheets=False, skip_vn_sheets=False, print_bkk_sheets=False)
     picked = [n for n in pick_sheets(names, cfg.get("sheet_include", []), exclude_patterns(rules))
               if _sheet_kind(n) != "OTHER"]
@@ -2262,6 +2262,10 @@ class App:
         # own row: leave out the SG / CN sheets
         opts5 = ttk.Frame(self.root)
         opts5.pack(fill="x", padx=16)
+        self.skipall_var = tk.BooleanVar(value=all(bool(self.cfg.get(k, False)) for k in COUNTRY_SKIP))
+        self.skipall_chk = ttk.Checkbutton(opts5, text="Skip ALL (SG, CN, VN)",
+                                           variable=self.skipall_var, command=self.on_skip_all_toggle)
+        self.skipall_chk.pack(side="left", padx=(0, 20))
         self.sg_var = tk.BooleanVar(value=bool(self.cfg.get("skip_sg_sheets", False)))
         self.sg_chk = ttk.Checkbutton(opts5, text="Skip SG sheets (INV / PL … - SG)",
                                       variable=self.sg_var, command=self.on_country_toggle)
@@ -2270,6 +2274,10 @@ class App:
         self.cn_chk = ttk.Checkbutton(opts5, text="Skip CN sheets (INV / PL … - CN)",
                                       variable=self.cn_var, command=self.on_country_toggle)
         self.cn_chk.pack(side="left", padx=(20, 0))
+        self.vn_var = tk.BooleanVar(value=bool(self.cfg.get("skip_vn_sheets", False)))
+        self.vn_chk = ttk.Checkbutton(opts5, text="Skip VN sheets (INV / PL … - VN)",
+                                      variable=self.vn_var, command=self.on_country_toggle)
+        self.vn_chk.pack(side="left", padx=(20, 0))
         # own row (PDF mode only): ONE combined print job, double-sided
         opts6 = ttk.Frame(self.root)
         opts6.pack(fill="x", padx=16)
@@ -2321,6 +2329,8 @@ class App:
             self.bkk_chk.configure(state="disabled")
             self.sg_chk.configure(state="disabled")
             self.cn_chk.configure(state="disabled")
+            self.vn_chk.configure(state="disabled")
+            self.skipall_chk.configure(state="disabled")
         self._sync_pdf_opts()
         self.btn_print.pack(side="left")
         self.btn_print_all = ttk.Button(actions, text="Print ALL found", command=self.do_print_many,
@@ -2578,6 +2588,8 @@ class App:
             self.bkk_chk.configure(state="disabled" if self.pdf_mode() else "normal")
             self.sg_chk.configure(state="disabled" if self.pdf_mode() else "normal")
             self.cn_chk.configure(state="disabled" if self.pdf_mode() else "normal")
+            self.vn_chk.configure(state="disabled" if self.pdf_mode() else "normal")
+            self.skipall_chk.configure(state="disabled" if self.pdf_mode() else "normal")
         except Exception:
             pass
         self.results = []
@@ -2765,10 +2777,19 @@ class App:
         if self.get_query():
             self.search()
 
+    def on_skip_all_toggle(self):
+        """Checkbox "Skip ALL (SG, CN, VN)": ticks / unticks the three country boxes together."""
+        on = bool(self.skipall_var.get())
+        for var in (self.sg_var, self.cn_var, self.vn_var):
+            var.set(on)
+        self.on_country_toggle()
+
     def on_country_toggle(self):
-        """Checkboxes "Skip SG sheets" / "Skip CN sheets"."""
+        """Checkboxes "Skip SG sheets" / "Skip CN sheets" / "Skip VN sheets"."""
+        self.skipall_var.set(bool(self.sg_var.get() and self.cn_var.get() and self.vn_var.get()))
         self.cfg["skip_sg_sheets"] = bool(self.sg_var.get())
         self.cfg["skip_cn_sheets"] = bool(self.cn_var.get())
+        self.cfg["skip_vn_sheets"] = bool(self.vn_var.get())
         save_config(self.cfg)
         self.plan.clear()          # cached plans were built with the old rule
         if self.get_query():
