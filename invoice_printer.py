@@ -36,7 +36,7 @@ try:
 except Exception:  # lets the non-GUI logic be imported/tested without tkinter
     tk = None
 
-APP_VERSION = "2.5.0"                    # single source of truth - the installer reads this too
+APP_VERSION = "2.5.1"                    # single source of truth - the installer reads this too
 APP_NAME = "Invoice Printer"
 FROZEN = getattr(sys, "frozen", False)   # True when running as the packaged .exe
 
@@ -147,6 +147,8 @@ DEFAULT_CONFIG = {
     # checkbox "Also print INV.BKK sheet": True = the Bangkok invoice sheet (INV.BKK) is printed with INV + PL.
     # False (default) = any pattern of "sheet_exclude" that mentions BKK keeps it out.
     "print_bkk_sheets": False,
+    # zoom % used when the INV.BKK sheet is printed (or saved as PDF).  0 = keep the sheet's own page setup.
+    "bkk_zoom": 70,
     # checkboxes "Skip SG sheets" / "Skip CN sheets" / "Skip VN sheets": True = sheets such as "INV(KNITTED) - SG" /
     # "PL(KNITTED) - CN" are not printed.  False (default) = they are printed.
     "skip_sg_sheets": False,
@@ -690,8 +692,12 @@ def include_patterns(cfg):
 
 
 def sheet_zoom(name, cfg):
-    """Zoom percent for this sheet from cfg['scaled_sheets'] (first matching regex), or None."""
-    for pat, pct in (cfg.get("scaled_sheets") or {}).items():
+    """Zoom percent for this sheet: cfg['scaled_sheets'] (first matching regex), then cfg['bkk_zoom']
+    for a BKK sheet, else None."""
+    rules = list((cfg.get("scaled_sheets") or {}).items())
+    if cfg.get("bkk_zoom", 70):
+        rules.append(("BKK", cfg.get("bkk_zoom", 70)))    # does not add BKK to the sheets to print
+    for pat, pct in rules:
         try:
             if re.search(pat, name, re.I):
                 return max(10, min(400, int(pct)))
@@ -701,7 +707,7 @@ def sheet_zoom(name, cfg):
 
 
 def apply_scaling(wb, picked, cfg):
-    """Set zoom (and a print area = used range, when the sheet has none) on the sheets that match scaled_sheets.
+    """Set zoom (and a print area = used range, when the sheet has none) on the sheets that have a zoom rule.
     The workbook is opened read-only and closed without saving, so the file on disk is never changed.
     Returns a note such as 'TRX_EXIM... at 70%'."""
     done = []
@@ -2256,7 +2262,9 @@ class App:
         opts4.pack(fill="x", padx=16)
         self.bkk_var = tk.BooleanVar(value=bool(self.cfg.get("print_bkk_sheets", False)))
         self.bkk_chk = ttk.Checkbutton(
-            opts4, text="Also print INV.BKK sheet (Bangkok invoice) – off = this sheet is not printed",
+            opts4, text=("Also print INV.BKK sheet (Bangkok invoice"
+                         + (f", {self.cfg.get('bkk_zoom', 70)} %" if self.cfg.get("bkk_zoom", 70) else "")
+                         + ") – off = this sheet is not printed"),
             variable=self.bkk_var, command=self.on_bkk_toggle)
         self.bkk_chk.pack(side="left")
         # own row: leave out the SG / CN sheets
